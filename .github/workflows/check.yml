@@ -5,10 +5,18 @@ permissions:
 jobs:
   linux:
     runs-on: ubuntu-24.04
-    container: fedora:latest
     steps:
-      - uses: actions/checkout@v4
-      - run: dnf -y install python3 rsync kopia systemd util-linux
-      - run: runuser -u nobody -- python3 -B -m unittest discover -v
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install Kopia CLI 0.23.1
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL https://github.com/kopia/kopia/releases/download/v0.23.1/kopia_0.23.1_linux_amd64.deb -o kopia.deb
+          echo '3998c96b2db3410880ec8f6723f3c127248915896c22e6b882b352693230253a  kopia.deb' | sha256sum -c -
+          dpkg-deb -x kopia.deb tools
+          echo "$PWD/tools/usr/bin" >> "$GITHUB_PATH"
+      - run: kopia --version && rsync --version
+      - run: python3 -B -m unittest discover -v
       - run: systemd-analyze verify systemd/backup-dispatch@.service systemd/backup-dispatch@.timer
       - run: bash -n install.sh

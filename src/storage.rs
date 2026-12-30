@@ -1,5 +1,7 @@
 use crate::{
-    Entries, Entry, Kind, Policy, Rule, Snapshot, check_relative, digest_file, hash, rule_for,
+    Entries, Entry, Kind, Policy, Rule, Snapshot, check_relative, digest_file, hash,
+    progress::{Meter, Phase, Progress},
+    rule_for,
 };
 use anyhow::{Context, Result, bail, ensure};
 use rustix::fs::{
@@ -8,7 +10,7 @@ use rustix::fs::{
 };
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -107,6 +109,15 @@ fn children(root: &File, path: &Path) -> Result<fs::ReadDir> {
 }
 
 pub fn scan(source: &Path, rules: &[Rule]) -> Result<Entries> {
+    scan_with_progress(source, rules, None)
+}
+
+pub(crate) fn scan_with_progress(
+    source: &Path,
+    rules: &[Rule],
+    report: Option<&mut dyn FnMut(Progress)>,
+) -> Result<Entries> {
+    let mut meter = report.map(|r| Meter::start(r, Phase::Scanning, None));
     crate::validate_rules(rules)?;
     let root = directory(source)?;
     let mut entries = Entries::new();
@@ -146,9 +157,16 @@ pub fn scan(source: &Path, rules: &[Rule]) -> Result<Entries> {
             let entry = inspect(&root, &path, policy, false)?;
             if entry.kind == Kind::Directory {
                 pending.push(path.clone());
+            } else if entry.kind == Kind::File
+                && let Some(meter) = &mut meter
+            {
+                meter.advance(1);
             }
             entries.insert(path, entry);
         }
+    }
+    if let Some(meter) = meter {
+        meter.finish();
     }
     Ok(entries)
 }
@@ -159,7 +177,15 @@ fn verify_entry(root: &File, path: &Path, entry: &Entry) -> Result<()> {
     Ok(())
 }
 
-fn verify_tree(root: &File, entries: &Entries) -> Result<()> {
+fn verify_tree(
+    root: &File,
+    entries: &Entries,
+    report: Option<&mut dyn FnMut(Progress)>,
+) -> Result<()> {
+    let mut meter = report.map(|r| {
+        let files = entries.values().filter(|e| e.kind == Kind::File).count() as u64;
+        Meter::start(r, Phase::Verifying, Some(files))
+    });
     let mut pending = vec![PathBuf::new()];
     let mut count = 0;
     while let Some(dir) = pending.pop() {
@@ -176,27 +202,72 @@ fn verify_tree(root: &File, entries: &Entries) -> Result<()> {
             verify_entry(root, &path, entry)?;
             if entry.kind == Kind::Directory {
                 pending.push(path);
+            } else if entry.kind == Kind::File
+                && let Some(meter) = &mut meter
+            {
+                meter.advance(1);
             }
             count += 1;
         }
     }
     ensure!(count == entries.len(), "missing archive entries");
+    if let Some(meter) = meter {
+        meter.finish();
+    }
     Ok(())
 }
 
 pub fn verify(data: &Path, entries: &Entries) -> Result<()> {
-    verify_tree(&archive_directory(data)?, entries)
+    verify_with_progress(data, entries, None)
+}
+
+pub(crate) fn verify_with_progress(
+    data: &Path,
+    entries: &Entries,
+    report: Option<&mut dyn FnMut(Progress)>,
+) -> Result<()> {
+    verify_tree(&archive_directory(data)?, entries, report)
+}
+
+fn read_progress(output: impl Read, meter: &mut Meter<'_>) -> std::io::Result<()> {
+    let mut reader = BufReader::new(output);
+    let mut row = Vec::new();
+    // progress2 overwrites one line. Read through '%' to get the current byte
+    // count immediately, without waiting for the next refresh or a newline.
+    while reader.read_until(b'%', &mut row)? != 0 {
+        if let Ok(text) = std::str::from_utf8(&row)
+            && text.ends_with('%')
+            && let Some(line) = text.rsplit(['\r', '\n']).next()
+            && let Some(bytes) = line.split_ascii_whitespace().next()
+            && let Ok(offset) = bytes.trim_end_matches('B').parse()
+        {
+            meter.partial(offset);
+        }
+        row.clear();
+    }
+    Ok(())
 }
 
 fn rsync<'a>(
     source: &File,
     data: &File,
-    paths: impl Iterator<Item = &'a Path>,
+    paths: impl Iterator<Item = &'a Path> + Send,
     options: &[&str],
+    meter: Option<&mut Meter<'_>>,
 ) -> Result<()> {
+    let mut command = Command::new("rsync");
+    if meter.is_some() {
+        command
+            .args([
+                "--info=progress2,name0,flist0",
+                "--no-human-readable",
+                "--outbuf=N",
+            ])
+            .stdout(Stdio::piped());
+    }
     // The receiver operates in the pinned destination. The sender can reopen
     // the parent's still-live source fd even when rsync closes inherited fds.
-    let mut child = Command::new("rsync")
+    let mut child = command
         .current_dir(fd_path(data))
         .args([
             "-aHAX",
@@ -223,8 +294,9 @@ fn rsync<'a>(
         .stdin(Stdio::piped())
         .spawn()
         .context("start rsync")?;
-    let write_list = || -> std::io::Result<()> {
-        let mut input = BufWriter::new(child.stdin.take().unwrap());
+    let stdin = child.stdin.take().unwrap();
+    let write_list = move || -> std::io::Result<()> {
+        let mut input = BufWriter::new(stdin);
         for path in paths {
             // Prefix even '#' and ';' filenames so they cannot become comments.
             input.write_all(b"./")?;
@@ -233,10 +305,24 @@ fn rsync<'a>(
         }
         input.flush()
     };
-    let sent = write_list();
+    let exchange = if let Some(meter) = meter {
+        // Drain progress concurrently so neither pipe can stall the other.
+        let output = child.stdout.take().unwrap();
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(write_list);
+            let read = read_progress(output, meter).context("read rsync progress");
+            writer
+                .join()
+                .unwrap()
+                .context("send file list to rsync")
+                .and(read)
+        })
+    } else {
+        write_list().context("send file list to rsync")
+    };
     let status = child.wait()?;
     ensure!(status.success(), "rsync failed: {status}");
-    sent.context("send file list to rsync")
+    exchange
 }
 
 fn identical(mut source: File, mut candidate: &File) -> Result<bool> {
@@ -330,6 +416,26 @@ fn check_space(data: &File, bytes: u64) -> Result<()> {
 }
 
 pub fn transfer(source: &Path, data: &Path, entries: &Entries, history: &[Snapshot]) -> Result<()> {
+    transfer_with_progress(source, data, entries, history, None)
+}
+
+pub(crate) fn transfer_with_progress(
+    source: &Path,
+    data: &Path,
+    entries: &Entries,
+    history: &[Snapshot],
+    mut report: Option<&mut dyn FnMut(Progress)>,
+) -> Result<()> {
+    let mut meter = if let Some(r) = report.as_mut() {
+        let bytes = entries
+            .values()
+            .filter(|e| e.kind == Kind::File)
+            .try_fold(0u64, |n, e| n.checked_add(e.size))
+            .context("logical file size overflow")?;
+        Some(Meter::start(*r, Phase::Copying, Some(bytes)))
+    } else {
+        None
+    };
     let source = archive_directory(source)?;
     let data = archive_directory(data)?;
     ensure!(
@@ -377,6 +483,7 @@ pub fn transfer(source: &Path, data: &Path, entries: &Entries, history: &[Snapsh
         }
     }
     let mut first_batch = Vec::new();
+    let mut first_bytes = 0_u64;
     let mut initial = 0_u64;
     // Keep the caller's per-entry metadata allowance in the total budget,
     // including when a failed clone requires an independent copy.
@@ -385,17 +492,21 @@ pub fn transfer(source: &Path, data: &Path, entries: &Entries, history: &[Snapsh
         if let Some((snapshot, candidate)) = group.candidate {
             let old = archive_directory(&snapshot.join("data"))?;
             if clone_equal(&source, &data, group.first, &old, candidate)? {
+                if let Some(meter) = &mut meter {
+                    meter.advance(size);
+                }
                 continue;
             }
         }
-        let size = size
+        let reserved = size
             .checked_next_multiple_of(4096)
             .context("file too large")?;
         if clone_repeated && group.repeated {
             first_batch.push(group.first);
-            initial = initial.saturating_add(size);
+            first_bytes = first_bytes.saturating_add(size);
+            initial = initial.saturating_add(reserved);
         } else {
-            remaining = remaining.saturating_add(size);
+            remaining = remaining.saturating_add(reserved);
         }
     }
     if !first_batch.is_empty() {
@@ -405,7 +516,11 @@ pub fn transfer(source: &Path, data: &Path, entries: &Entries, history: &[Snapsh
             &data,
             first_batch.into_iter(),
             &["--no-implied-dirs"],
+            meter.as_mut(),
         )?;
+        if let Some(meter) = &mut meter {
+            meter.advance(first_bytes);
+        }
     }
     for (path, entry) in entries {
         if entry.kind != Kind::File || entry.size == 0 {
@@ -414,7 +529,14 @@ pub fn transfer(source: &Path, data: &Path, entries: &Entries, history: &[Snapsh
         let first = groups[&(entry.size, &entry.digest)].first;
         // Without reflinks there is only one rsync batch. Charge every path
         // up front. Even a successful probe cannot guarantee each real clone.
-        if first != path && (!clone_repeated || !clone_equal(&source, &data, path, &data, first)?) {
+        if first == path {
+            continue;
+        }
+        if clone_repeated && clone_equal(&source, &data, path, &data, first)? {
+            if let Some(meter) = &mut meter {
+                meter.advance(entry.size);
+            }
+        } else {
             let size = entry
                 .size
                 .checked_next_multiple_of(4096)
@@ -430,8 +552,12 @@ pub fn transfer(source: &Path, data: &Path, entries: &Entries, history: &[Snapsh
         &data,
         entries.keys().map(PathBuf::as_path),
         &["--size-only"],
+        meter.as_mut(),
     )?;
-    verify_tree(&data, entries)
+    if let Some(meter) = meter {
+        meter.finish();
+    }
+    verify_tree(&data, entries, report)
 }
 
 pub fn restore(data: &Path, entries: &Entries, relative: &Path, destination: &Path) -> Result<()> {
@@ -474,6 +600,7 @@ pub fn restore(data: &Path, entries: &Entries, relative: &Path, destination: &Pa
         &stage,
         std::iter::once(relative),
         &["--no-relative"],
+        None,
     )?;
     let leaf = Path::new(relative.file_name().unwrap());
     verify_entry(&stage, leaf, entry)?;

@@ -1,8 +1,10 @@
 //! Operations performed as the archive owner, never as the privileged disk manager.
 use crate::{
-    Entries, Kind, Manifest, Rule, Snapshot, all_snapshots, catalog, check_name, disk::Target,
-    fault, hash, load_snapshot, mkdir, publish, read_json, retention, same_mount, seal, storage,
-    sync_dir, write_json,
+    Entries, Kind, Manifest, Rule, Snapshot, all_snapshots, catalog, check_name,
+    disk::Target,
+    fault, hash, load_snapshot, mkdir,
+    progress::{Phase, Progress},
+    publish, read_json, retention, same_mount, seal, storage, sync_dir, write_json,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -142,7 +144,12 @@ impl Store<'_> {
         Ok(base)
     }
 
-    fn source_entries(&self, base: &Path, register: bool) -> Result<Entries> {
+    fn source_entries(
+        &self,
+        base: &Path,
+        register: bool,
+        report: Option<&mut dyn FnMut(Progress)>,
+    ) -> Result<Entries> {
         ensure!(
             self.source.is_absolute() && self.source.canonicalize()? == self.source,
             "source must be a real absolute directory"
@@ -177,7 +184,7 @@ impl Store<'_> {
                 "source identity changed"
             );
         }
-        let entries = storage::scan(self.source, self.rules)?;
+        let entries = storage::scan_with_progress(self.source, self.rules, report)?;
         if new {
             write_json(&record, &binding)?;
         }
@@ -186,7 +193,14 @@ impl Store<'_> {
 
     /// A target-side intent survives loss of the host index. An acknowledged intent
     /// may be replaced; an unacknowledged publication must be verified, not copied again.
-    pub fn run(&self, requested: &str, acknowledged: Option<&str>, now: u64) -> Result<String> {
+    pub fn run(
+        &self,
+        requested: &str,
+        acknowledged: Option<&str>,
+        now: u64,
+        report: &mut dyn FnMut(Progress),
+    ) -> Result<String> {
+        report(Progress::stage(Phase::Checking));
         check_name(requested)?;
         let base = self.checked_base()?;
         if let Some(owner) = retention::pending_job(&base)? {
@@ -195,7 +209,8 @@ impl Store<'_> {
                 "unfinished retirement: run {owner} first"
             );
         }
-        let entries = self.source_entries(&base, true)?;
+        let entries = self.source_entries(&base, true, Some(report))?;
+        report(Progress::stage(Phase::Retaining));
         retention::recover(&base, self.job)?;
         let work = base.join("work").join(self.job);
         let published = base.join("snapshots").join(self.job);
@@ -210,7 +225,9 @@ impl Store<'_> {
             if acknowledged != Some(&intent.id) {
                 let prior = published.join(&intent.id);
                 if prior.try_exists()? {
-                    if let Err(error) = self.verify_point(&intent.id, false) {
+                    if let Err(error) =
+                        self.verify_point_with_progress(&intent.id, false, Some(report))
+                    {
                         // Do not move arbitrary historical directories or interpret a
                         // transient read/lease failure as evidence of damaged data.
                         let io_failure = error.downcast_ref::<std::io::Error>().is_some_and(|e| {
@@ -317,12 +334,13 @@ impl Store<'_> {
         sync_dir(&work)?;
         let data = stage.join("data");
         fs::create_dir(&data)?;
-        storage::transfer(self.source, &data, &entries, &history)?;
+        storage::transfer_with_progress(self.source, &data, &entries, &history, Some(report))?;
         fault("transfer")?;
         ensure!(
-            self.source_entries(&base, false)? == entries,
+            self.source_entries(&base, false, Some(report))? == entries,
             "source changed during backup"
         );
+        report(Progress::stage(Phase::Publishing));
         let manifest = Manifest {
             job: self.job.to_owned(),
             id: id.clone(),
@@ -390,10 +408,19 @@ impl Store<'_> {
     }
 
     pub fn verify_point(&self, id: &str, drill: bool) -> Result<()> {
+        self.verify_point_with_progress(id, drill, None)
+    }
+
+    fn verify_point_with_progress(
+        &self,
+        id: &str,
+        drill: bool,
+        report: Option<&mut dyn FnMut(Progress)>,
+    ) -> Result<()> {
         let point = self.point(id)?;
         let data = point.path.join("data");
         let entries = &point.manifest.entries;
-        storage::verify(&data, entries)?;
+        storage::verify_with_progress(&data, entries, report)?;
         if drill {
             let (relative, entry) = entries
                 .iter()
@@ -422,7 +449,7 @@ impl Store<'_> {
             !quarantined(&base)?,
             "quarantined versions need review before retirement"
         );
-        let entries = self.source_entries(&base, false)?;
+        let entries = self.source_entries(&base, false, None)?;
         let intent_path = base.join("work").join(self.job).join("intent.json");
         let mut blocked = false;
         if intent_path.try_exists()? {

@@ -1,6 +1,7 @@
 use crate::{
     config::{Config, Job},
-    state::{self, Attempt, Point, Status},
+    live::{self, Recorder},
+    state::{self, Attempt, Mount, Point, Status},
     worker::{self, Action},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -8,6 +9,7 @@ use plugbak::{
     archive::{new_run_id, space},
     disk::{Target, Volume},
     fault,
+    progress::Phase,
 };
 use serde_json::{Value, json};
 use std::{
@@ -72,7 +74,7 @@ pub fn enroll(cfg: &Config, key: &str, now: u64) -> Result<Value> {
                 }
             }
             if let Some((name, _)) = jobs.iter().find(|(_, j)| matches!(j, Job::Archive { .. })) {
-                worker::perform(cfg, vol, name, now, Action::Enroll)?;
+                worker::perform(cfg, vol, name, now, Action::Enroll, None)?;
             }
             sync(vol)
         })?
@@ -111,7 +113,25 @@ impl<'a> Task<'a> {
     }
 
     pub fn query(&self) -> Result<Value> {
-        let mut public = serde_json::to_value(Status::read(&self.path)?)?;
+        let s = Status::read(&self.path)?;
+        let observation = if s.attempt == Attempt::Running {
+            live::current(&self.path, s.attempted_at)
+        } else {
+            None
+        };
+        let mut public = serde_json::to_value(s)?;
+        public["engine"] = match self.job {
+            Job::Kopia { .. } => "Kopia",
+            Job::Archive { .. } => "rsync",
+        }
+        .into();
+        public["active"] = observation.is_some().into();
+        public["progress"] = Value::Null;
+        if let Some((progress, updated)) = observation {
+            public["phase"] = serde_json::to_value(progress.phase)?;
+            public["progress"] = serde_json::to_value(progress)?;
+            public["updated_at"] = updated.into();
+        }
         public["job"] = self.name.into();
         public["target"] = self.job.target().into();
         public["schema"] = 1.into();
@@ -145,12 +165,22 @@ impl<'a> Task<'a> {
                             relative: relative.to_owned(),
                             output,
                         },
+                        None,
                     )?;
                 }
                 vol.check()?;
                 Ok(json!({"restored_from":id}))
             })?
             .context("target offline")
+    }
+
+    pub fn review(&self) -> Result<Value> {
+        ensure!(
+            matches!(self.job, Job::Archive { .. }),
+            "Kopia manages its own retention"
+        );
+        let s = Status::read(&self.path)?;
+        self.target.inspect(|vol| self.cleanup_plan(vol, s, None))
     }
 
     pub fn clean(&self, confirmation: Option<String>) -> Result<Value> {
@@ -164,33 +194,42 @@ impl<'a> Task<'a> {
         } else {
             Some(state::lock(&self.path)?)
         };
-        let mut s = Status::read(&self.path)?;
+        let s = Status::read(&self.path)?;
         self.target
-            .mounted(false, |vol| {
-                if !preview {
-                    vol.health(false)?;
-                }
-                let out = worker::perform(
-                    self.cfg,
-                    vol,
-                    self.name,
-                    self.now,
-                    Action::Clean {
-                        confirmation,
-                        acknowledged: s.last_success.as_ref().map(|p| p.id.clone()),
-                    },
-                )?;
-                if !preview {
-                    sync(vol)?;
-                    s.history = out.history;
-                    s.save(&self.path)?;
-                }
-                out.plan.context("missing cleanup report")
-            })?
+            .mounted(false, |vol| self.cleanup_plan(vol, s, confirmation))?
             .context("target offline")
     }
 
-    fn backup(&self, vol: &Volume, s: &mut Status) -> Result<()> {
+    fn cleanup_plan(
+        &self,
+        vol: &Volume,
+        mut s: Status,
+        confirmation: Option<String>,
+    ) -> Result<Value> {
+        let apply = confirmation.is_some();
+        if apply {
+            vol.health(false)?;
+        }
+        let out = worker::perform(
+            self.cfg,
+            vol,
+            self.name,
+            self.now,
+            Action::Clean {
+                confirmation,
+                acknowledged: s.last_success.as_ref().map(|p| p.id.clone()),
+            },
+            None,
+        )?;
+        if apply {
+            sync(vol)?;
+            s.history = out.history;
+            s.save(&self.path)?;
+        }
+        out.plan.context("missing cleanup report")
+    }
+
+    fn backup(&self, vol: &Volume, s: &mut Status, live: &mut Recorder) -> Result<()> {
         if s.pending.is_none() {
             s.pending = Some(new_run_id()?);
             s.save(&self.path)?;
@@ -202,6 +241,7 @@ impl<'a> Task<'a> {
                 capacity.available >= 64 * 1024 * 1024 * 1024,
                 "Kopia requires 64 GiB available"
             );
+            live.stage(Phase::Kopia);
             let committed = k.backup(vol, &id)?;
             Point {
                 id: committed.id,
@@ -213,15 +253,17 @@ impl<'a> Task<'a> {
                 id,
                 acknowledged: s.last_success.as_ref().map(|p| p.id.clone()),
             };
-            let out = worker::perform(self.cfg, vol, self.name, self.now, action)?;
+            let out = worker::perform(self.cfg, vol, self.name, self.now, action, Some(live))?;
             let p = out
                 .point
                 .context("archive worker did not return a restore point")?;
             ensure!(!p.preserved, "retired versions are not new restore points");
+            live.stage(Phase::Syncing);
             sync(vol)?;
             s.history = out.history;
             return self.commit(vol, s, p);
         };
+        live.stage(Phase::Syncing);
         sync(vol)?;
         s.history.retain(|p| p.id != point.id);
         s.history.push(point.clone());
@@ -242,7 +284,14 @@ impl<'a> Task<'a> {
             fault("drill")?;
             k.drill(vol, id.as_deref().context("no recorded Kopia snapshot")?)?;
         } else {
-            let out = worker::perform(self.cfg, vol, self.name, self.now, Action::Verify { id })?;
+            let out = worker::perform(
+                self.cfg,
+                vol,
+                self.name,
+                self.now,
+                Action::Verify { id },
+                None,
+            )?;
             sync(vol)?;
             s.history = out.history;
             if s.last_success.is_none() && s.pending.is_none() {
@@ -303,9 +352,18 @@ impl<'a> Task<'a> {
         if !backup && !verify && !scrub {
             return self.query();
         }
+        let mut live = Recorder::new(&self.path, now);
         let result = self.target.mounted(false, |vol| {
             s.since.get_or_insert(now);
             s.attempt = Attempt::Running;
+            s.phase = Some(Phase::Checking);
+            s.mount = if physical {
+                Mount::InUse
+            } else {
+                Mount::Directory
+            };
+            s.updated_at = Some(now);
+            live.stage(Phase::Checking);
             s.attempted_at = Some(now);
             s.save(&self.path)?;
             if physical {
@@ -313,12 +371,14 @@ impl<'a> Task<'a> {
                 s.last_health_check = Some(now);
             }
             if backup {
-                self.backup(vol, &mut s)?;
+                self.backup(vol, &mut s, &mut live)?;
             }
             if verify {
+                live.stage(Phase::Drill);
                 self.drill(vol, &mut s)?;
             }
             if scrub {
+                live.stage(Phase::Scrub);
                 vol.health(true)?;
                 vol.check()?;
                 s.last_scrub = Some(now);
@@ -326,10 +386,22 @@ impl<'a> Task<'a> {
             let capacity = space(vol.root(), 0)?;
             s.space_free = Some(capacity.available);
             s.space_total = Some(capacity.total);
-            vol.check()
+            s.space_at = Some(live::now());
+            live.stage(Phase::Releasing);
+            vol.check()?;
+            Ok(if vol.owns_mount() {
+                Mount::Released
+            } else if physical {
+                Mount::Borrowed
+            } else {
+                Mount::Directory
+            })
         });
+        s.updated_at = Some(live::now());
         match result {
-            Ok(Some(())) => {
+            Ok(Some(mount)) => {
+                s.mount = mount;
+                s.phase = None;
                 s.attempt = Attempt::Complete;
                 s.save(&self.path)?;
                 if automatic && backup {
@@ -346,6 +418,8 @@ impl<'a> Task<'a> {
             Ok(None) => {
                 if s.attempt != Attempt::Waiting {
                     s.attempt = Attempt::Waiting;
+                    s.mount = Mount::Offline;
+                    s.phase = None;
                     s.attempted_at = Some(now);
                     s.save(&self.path)?;
                 }
@@ -355,6 +429,8 @@ impl<'a> Task<'a> {
             }
             Err(error) => {
                 s.attempt = Attempt::Failed;
+                s.phase = Some(live.phase);
+                s.mount = Mount::Unknown;
                 s.attempted_at = Some(now);
                 if let Err(save_error) = s.save(&self.path) {
                     eprintln!("could not save job failure: {save_error:#}");

@@ -13,6 +13,7 @@ pub mod analysis;
 pub mod archive;
 pub mod disk;
 pub mod kopia;
+pub mod progress;
 pub mod retention;
 pub mod storage;
 
@@ -281,12 +282,26 @@ pub fn publish(source: &Path, dest: &Path) -> Result<()> {
 }
 
 pub fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    store_json(path, value, false)
+}
+
+/// Publish already-sanitized host status with read permissions in place at rename.
+pub fn write_public_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    store_json(path, value, true)
+}
+
+fn store_json(path: &Path, value: &impl Serialize, public: bool) -> Result<()> {
     let dir = parent(path)?;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     {
         let mut writer = std::io::BufWriter::new(file.as_file_mut());
         serde_json::to_writer(&mut writer, value)?;
         writer.flush()?;
+    }
+    if public {
+        use std::os::unix::fs::PermissionsExt;
+        file.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o644))?;
     }
     file.as_file().sync_all()?;
     file.persist(path)?;

@@ -1,9 +1,9 @@
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Local};
-use plugbak::{check_name, read_json, write_json};
+use plugbak::{check_name, progress::Phase, read_json, write_public_json};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -24,6 +24,18 @@ pub enum Attempt {
     Complete,
 }
 
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Mount {
+    #[default]
+    Unknown,
+    Directory,
+    InUse,
+    Borrowed,
+    Released,
+    Offline,
+}
+
 /// All fields are safe for the read-only status view. Never retain file paths,
 /// backup credentials or raw stderr in the public record.
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -31,6 +43,11 @@ pub struct Status {
     pub since: Option<u64>,
     pub attempt: Attempt,
     pub attempted_at: Option<u64>,
+    pub updated_at: Option<u64>,
+    pub space_at: Option<u64>,
+    pub phase: Option<Phase>,
+    #[serde(default)]
+    pub mount: Mount,
     pub pending: Option<String>,
     pub last_success: Option<Point>,
     pub last_drill: Option<u64>,
@@ -66,11 +83,7 @@ impl Status {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        write_json(path, self)?;
-        let file = File::open(path)?;
-        file.set_permissions(fs::Permissions::from_mode(0o644))?;
-        file.sync_all()?;
-        Ok(())
+        write_public_json(path, self)
     }
 
     pub fn overdue(&mut self, now: u64) -> Option<u64> {

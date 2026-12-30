@@ -127,6 +127,12 @@ run restore media "$(cat first-id)" docs/note /lab/source/restored
 [[ $(cat source/restored) == original ]]
 points=(target/PlugBak/snapshots/media/*)
 [[ $(cat "${points[-1]}/data/docs/note") == revised ]]
+# Exercise the actual supervisor -> unprivileged worker progress pipe. The
+# temporary supervisor index is private to this disposable boot.
+sed -e 's|/lab/state|/tmp/supervised|' -e 's/jobs.media/jobs.supervised/' /etc/plugbak.toml >/tmp/jobs.toml
+supervised=$(plugbak --config /tmp/jobs.toml run supervised --json)
+[[ $supervised == *'"attempt":"complete"'* && $supervised == *'"active":false'* ]]
+[[ ! -e /tmp/supervised/supervised.guest-test.live ]]
 # Borrow a real mount inside the private VM. A nested mount must block cleanup.
 mkdir /lab/foreign
 mount --bind /lab/foreign target/PlugBak/snapshots

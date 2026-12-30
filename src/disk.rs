@@ -87,7 +87,7 @@ impl Target {
                 "target must already be mounted for analysis"
             );
         }
-        self.with_volume(dir, Access::Inspect, op)
+        self.with_volume(dir, Access::Inspect, false, op)
     }
 
     pub fn mounted<T>(
@@ -114,12 +114,12 @@ impl Target {
                     return Ok(None);
                 };
                 return private_mount(&dir, self.path(), &node, uuid, |mounted| {
-                    self.with_volume(mounted, access, op)
+                    self.with_volume(mounted, access, true, op)
                 })
                 .map(Some);
             }
         }
-        self.with_volume(dir, access, op).map(Some)
+        self.with_volume(dir, access, false, op).map(Some)
     }
 
     /// Recheck the supervisor's inherited descriptor in a worker after dropping privileges.
@@ -162,6 +162,7 @@ impl Target {
         &self,
         dir: File,
         access: Access,
+        private_mount: bool,
         op: impl FnOnce(&Volume) -> Result<T>,
     ) -> Result<T> {
         // Lock the directory itself. A path-based lock could be bypassed by a rename or a bind mount.
@@ -173,6 +174,7 @@ impl Target {
         flock(&dir, lock).context("target is busy or cannot be locked")?;
         let volume = Volume {
             target: self,
+            private_mount,
             root: fd_path(&dir),
             dir: Arc::new(dir),
             delegated: std::cell::Cell::new(false),
@@ -194,6 +196,7 @@ impl Target {
 
 pub struct Volume<'a> {
     target: &'a Target,
+    private_mount: bool,
     dir: Arc<File>,
     root: PathBuf,
     delegated: std::cell::Cell<bool>,
@@ -212,6 +215,10 @@ impl Drop for Volume<'_> {
 impl Volume<'_> {
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    pub fn owns_mount(&self) -> bool {
+        self.private_mount
     }
 
     /// Pass the pinned directory and its lock only to this command. The command

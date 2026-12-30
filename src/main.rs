@@ -1,18 +1,19 @@
 mod config;
+mod doctor;
 mod jobs;
+mod live;
 mod report;
+mod review;
 mod state;
+mod terminal;
+mod views;
 mod worker;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use config::Config;
 use jobs::{Mode, Task};
-use serde_json::Value;
-use std::{
-    io::{self, IsTerminal},
-    path::PathBuf,
-};
+use std::{io::IsTerminal, path::PathBuf};
 
 #[derive(Parser)]
 #[command(version, about = "Verified Linux backups for removable disks")]
@@ -31,8 +32,19 @@ struct Cli {
 enum Cmd {
     /// Read the last host-side observation, without opening a backup disk.
     Status { job: Option<String> },
+    /// Observe active jobs. Press q or Ctrl+C to leave without stopping them.
+    Watch {
+        job: Option<String>,
+        /// Print a single observation (also the default for JSON and non-interactive output).
+        #[arg(long)]
+        once: bool,
+    },
     /// List last indexed restore points, without mounting a target.
-    History { job: String },
+    History { job: Option<String> },
+    /// Diagnose recorded failures, freshness and scheduling without opening backup disks.
+    Doctor { job: Option<String> },
+    /// Inspect retention interactively on an already accessible target. Never deletes.
+    Review { job: String },
     /// Inspect a local directory's filesystem or an already accessible backup target.
     Analyze {
         #[arg(required_unless_present = "filesystem", conflicts_with = "filesystem")]
@@ -70,56 +82,9 @@ enum Cmd {
     ArchiveWorker,
 }
 
-fn show_status(value: &Value) {
-    let color = io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
-    let attempt = value["attempt"].as_str().unwrap_or("unknown");
-    let style = match attempt {
-        "complete" => "32",
-        "failed" => "31",
-        "running" => "36",
-        "waiting" => "33",
-        _ => "90",
-    };
-    let label = if color {
-        format!("\x1b[{style}m{attempt}\x1b[0m")
-    } else {
-        attempt.into()
-    };
-    let date = |stamp: &Value| {
-        stamp
-            .as_i64()
-            .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
-            .map(|dt| dt.with_timezone(&chrono::Local).format("%F %R").to_string())
-            .unwrap_or_else(|| "—".into())
-    };
-    println!(
-        "{} / {}    {label}    {}",
-        value["job"].as_str().unwrap_or_default(),
-        value["target"].as_str().unwrap_or_default(),
-        date(&value["attempted_at"])
-    );
-    println!(
-        "  Last backup   {}  {}",
-        date(&value["last_success"]["created"]),
-        value["last_success"]["id"].as_str().unwrap_or("")
-    );
-    println!(
-        "  Restore drill {}    Scrub  {}",
-        date(&value["last_drill"]),
-        date(&value["last_scrub"])
-    );
-    if let (Some(free), Some(total)) = (value["space_free"].as_u64(), value["space_total"].as_u64())
-    {
-        println!(
-            "  Last observed {:.1} / {:.1} GiB free",
-            free as f64 / 1073741824.,
-            total as f64 / 1073741824.
-        );
-    }
-}
-
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    let brief = cli.command.is_none();
     let command = cli.command.unwrap_or(Cmd::Status { job: None });
     if matches!(command, Cmd::ArchiveWorker) {
         return worker::child();
@@ -143,18 +108,26 @@ fn main() -> Result<()> {
             now,
         );
     }
+    if let Cmd::Doctor { job } = command {
+        if !doctor::run(&cli.config, job.as_deref(), now, cli.json)? {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     let cfg = Config::load(&cli.config)?;
     let task = |name| Task::new(&cfg, name, now);
     let result = match command {
-        Cmd::ArchiveWorker | Cmd::Analyze { .. } => unreachable!(),
-        Cmd::Status { job: Some(job) } => task(&job)?.query()?,
-        Cmd::Status { job: None } => Value::Array(
-            cfg.jobs
-                .keys()
-                .map(|name| task(name)?.query())
-                .collect::<Result<_>>()?,
-        ),
-        Cmd::History { job } => task(&job)?.query()?["history"].take(),
+        Cmd::ArchiveWorker | Cmd::Analyze { .. } | Cmd::Doctor { .. } => unreachable!(),
+        Cmd::Status { job } => views::query(&cfg, job.as_deref(), now)?,
+        Cmd::Watch { job, once } => return views::watch(&cfg, job.as_deref(), once, cli.json),
+        Cmd::History { job } => return views::history(&cfg, job.as_deref(), now, cli.json),
+        Cmd::Review { job } => {
+            if !cli.json && std::io::stderr().is_terminal() {
+                eprintln!("正在核对来源与归档，仅读取，不会清理…");
+            }
+            let plan = task(&job)?.review()?;
+            return review::run(&job, plan, cli.json);
+        }
         Cmd::CheckConfig => serde_json::json!({"targets":cfg.targets.len(),"jobs":cfg.jobs.len()}),
         Cmd::Enroll { target } => jobs::enroll(&cfg, &target, now)?,
         Cmd::Tick { job } => task(&job)?.execute(Mode::Tick)?,
@@ -170,12 +143,10 @@ fn main() -> Result<()> {
     };
     if cli.json {
         println!("{result}");
-    } else if result.get("attempt").is_some() {
-        show_status(&result);
-    } else if result.is_array() && result[0].get("attempt").is_some() {
-        for item in result.as_array().unwrap() {
-            show_status(item);
-        }
+    } else if result.get("attempt").is_some()
+        || (result.is_array() && result[0].get("attempt").is_some())
+    {
+        views::status(&result, brief, live::now());
     } else {
         println!("{}", serde_json::to_string_pretty(&result)?);
     }

@@ -1,14 +1,12 @@
 use crate::{
     config::{Config, Job},
+    terminal::{Terminal, Tone, fit, size},
     worker::{self, Action},
 };
 use anyhow::{Context, Result, ensure};
 use plugbak::analysis::{self, ArchiveSummary, Filesystem};
 use serde::Serialize;
-use std::{
-    io::{self, IsTerminal},
-    path::Path,
-};
+use std::path::Path;
 
 #[derive(Serialize)]
 struct Report {
@@ -40,7 +38,7 @@ pub fn show(
         target.inspect(|vol| {
             let archive = if matches!(job, Job::Archive { .. }) {
                 let result =
-                    worker::perform(&cfg, vol, name, now, Action::Analyze { by_directory })?;
+                    worker::perform(&cfg, vol, name, now, Action::Analyze { by_directory }, None)?;
                 Some(result.analysis.context("missing archive analysis")?)
             } else {
                 ensure!(
@@ -65,94 +63,88 @@ pub fn show(
     Ok(())
 }
 
-fn size(bytes: u64) -> String {
-    let mut n = bytes as f64;
-    for unit in ["B", "KiB", "MiB", "GiB", "TiB", "PiB"] {
-        if n < 1024. {
-            return if unit == "B" {
-                format!("{bytes} B")
-            } else {
-                format!("{n:.2} {unit}")
-            };
-        }
-        n /= 1024.;
-    }
-    format!("{n:.2} EiB")
-}
-
 fn display(report: &Report) {
+    let term = Terminal::detect();
     let fs = &report.filesystem;
     let percent = 100.0 * fs.available_bytes as f64 / fs.capacity_bytes as f64;
-    let free = format!("{} available ({percent:.2}%)", size(fs.available_bytes));
-    let color = io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
-    let free = if color {
-        let code = if percent < 5.0 {
-            31
-        } else if percent < 10.0 {
-            33
-        } else {
-            32
-        };
-        format!("\x1b[{code}m{free}\x1b[0m")
+    let tone = if percent < 5.0 {
+        Tone::Error
+    } else if percent < 10.0 {
+        Tone::Warn
     } else {
-        free
+        Tone::Good
     };
-    println!(
-        "Filesystem    {free}  /  {} capacity",
-        size(fs.capacity_bytes)
+    let free = term.paint(
+        tone,
+        &format!("{} 可用 ({percent:.2}%)", size(fs.available_bytes)),
     );
+    if term.cols < 55 {
+        println!("{free}\n总容量  {}", size(fs.capacity_bytes));
+    } else {
+        println!("文件系统  {free}  /  {} 总容量", size(fs.capacity_bytes));
+    }
     if let Some(b) = &fs.btrfs {
         println!(
-            "Btrfs         {} allocated    {} used",
+            "{}  已分配 {}  已用 {}",
+            term.paint(Tone::Strong, "Btrfs"),
             size(b.allocated_bytes),
             size(b.used_bytes)
         );
         if let Some(bytes) = b.unallocated_bytes {
-            println!(
-                "              {} not allocated to block groups",
-                size(bytes)
-            );
+            println!("       未分配给块组 {}", size(bytes));
         }
         for (label, g) in [
-            ("Data", &b.data),
-            ("Metadata", &b.metadata),
-            ("System", &b.system),
+            ("数据  ", &b.data),
+            ("元数据", &b.metadata),
+            ("系统  ", &b.system),
         ] {
             if g.total_bytes == 0 {
                 continue;
             }
             let ratio = 100.0 * g.used_bytes as f64 / g.total_bytes as f64;
-            println!(
-                "  {label:12}{:>11} / {:>11}   {ratio:6.2}%   physical allocation {}",
-                size(g.used_bytes),
-                size(g.total_bytes),
-                size(g.disk_total)
-            );
+            if term.cols >= 70 {
+                println!(
+                    "  {label}  {:>11} / {:>11}  {ratio:6.2}%   物理分配 {}",
+                    size(g.used_bytes),
+                    size(g.total_bytes),
+                    size(g.disk_total)
+                );
+            } else {
+                println!("  {label}  {ratio:6.2}%  物理 {}", size(g.disk_total));
+            }
         }
     } else if fs.is_btrfs {
-        println!("Btrfs         block-group details unavailable");
+        println!("Btrfs  无法读取块组明细");
     }
     if let Some(a) = &report.archive {
         println!(
-            "\nArchive       {} restore points, {} preserved",
-            a.restore_points, a.preserved_points
+            "\n{}  {} 个恢复点，{} 个保全版本",
+            term.paint(Tone::Strong, "归档"),
+            a.restore_points,
+            a.preserved_points
         );
-        println!("  Current     {} logical", size(a.current_logical_bytes));
+        for (label, value) in [
+            ("当前版本", a.current_logical_bytes),
+            ("历史版本", a.history_logical_bytes),
+            ("唯一内容", a.unique_content_bytes),
+            ("重复内容", a.repeated_logical_bytes),
+        ] {
+            println!("  {label}  {:>11}", size(value));
+        }
         println!(
-            "  History     {} logical (including preserved)",
-            size(a.history_logical_bytes)
-        );
-        println!("  Unique      {} by content", size(a.unique_content_bytes));
-        println!(
-            "  Repeated    {} logical; not a reclaim estimate",
-            size(a.repeated_logical_bytes)
+            "{}",
+            term.paint(Tone::Muted, "重复逻辑大小不等于可回收空间。")
         );
         if let Some(dirs) = &a.directories {
-            println!("\nAll versions by directory (logical)");
+            println!("\n全部版本按目录统计（逻辑大小）");
             let mut sorted: Vec<_> = dirs.iter().collect();
             sorted.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
             for (name, n) in sorted {
-                println!("  {:>12}  {name:?}", size(*n));
+                println!(
+                    "  {:>12}  {}",
+                    size(*n),
+                    fit(name, term.cols.saturating_sub(17))
+                );
             }
         }
     }

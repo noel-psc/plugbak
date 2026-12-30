@@ -23,7 +23,7 @@ pub struct Plan {
     pub estimated_reclaimable_bytes: Option<u64>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Version {
     pub id: String,
     pub created: u64,
@@ -31,7 +31,7 @@ pub struct Version {
     pub entries: BTreeMap<PathBuf, Protection>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Protection {
     Archive,

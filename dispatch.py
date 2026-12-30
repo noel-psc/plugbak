@@ -86,7 +86,7 @@ def notify(user, message, critical=False):
     if Path(runtime, 'bus').is_socket() and Path('/usr/bin/notify-send').exists():
         try:
             subprocess.run(['/usr/bin/notify-send', '-u', 'critical' if critical else 'normal',
-                            'DiskDuet', message], timeout=5, user=user.pw_uid,
+                            'PlugBak', message], timeout=5, user=user.pw_uid,
                            group=user.pw_gid, extra_groups=[], env={'XDG_RUNTIME_DIR': runtime,
                            'DBUS_SESSION_BUS_ADDRESS': f'unix:path={runtime}/bus'})
         except (OSError, subprocess.TimeoutExpired) as error:

@@ -1,4 +1,6 @@
-# DiskDuet
+# PlugBak
+
+Plug in. Back up. Unplug.
 
 给偶尔接上移动硬盘的 Linux 电脑做本地备份。系统盘用 Kopia 保存 `/` 的快照，资料盘用 rsync 生成能直接打开的日期目录。两块盘可以分开接入。
 
@@ -40,7 +42,7 @@ sudo systemctl enable --now backup-dispatch@kopia.timer backup-dispatch@archive.
 sudo systemctl start --no-block backup-dispatch@kopia.service backup-dispatch@archive.service
 ```
 
-旧盘的 `versions/` 保留原样。迁移首次归档可使用旧 `LAST-SYNC.txt` 指向的目录作为硬链接来源。DiskDuet 只清理 `backup-dispatch/` 下自己发布的归档。每次归档会读取源文件计算 SHA-256，首次迁移还需要读取旧文件，比平时的增量复制慢。校验通过后，临时目录和清单一起改名为正式日期目录。断电留下的 `.partial-` 和 `.retiring-` 目录不参与恢复点选择，排查后再人工处理。
+旧盘的 `versions/` 保留原样。迁移首次归档可使用旧 `LAST-SYNC.txt` 指向的目录作为硬链接来源。PlugBak 只清理 `backup-dispatch/` 下自己发布的归档。每次归档会读取源文件计算 SHA-256，首次迁移还需要读取旧文件，比平时的增量复制慢。校验通过后，临时目录和清单一起改名为正式日期目录。断电留下的 `.partial-` 和 `.retiring-` 目录不参与恢复点选择，排查后再人工处理。
 
 回退时停用两个新版 timer，等两个服务退出后再启用旧 timer。不要同时启用两代任务。新版的备份和状态可保留，旧程序不会读取这些状态。
 

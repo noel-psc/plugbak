@@ -1,0 +1,21 @@
+[Unit]
+Description=PlugBak backup job %i
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/plugbak tick %i
+Environment=PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=HOME=/root
+Environment=LC_ALL=C.UTF-8
+EnvironmentFile=-/etc/plugbak/%i.env
+PrivateMounts=yes
+PrivateTmp=yes
+StateDirectory=plugbak
+StateDirectoryMode=0755
+UMask=0022
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+TimeoutStartSec=12h
+TimeoutStopSec=2min

@@ -1,0 +1,123 @@
+use anyhow::{Context, Result, ensure};
+use chrono::{DateTime, Local};
+use plugbak::{check_name, read_json, write_json};
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File, OpenOptions};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Point {
+    pub id: String,
+    pub created: u64,
+    pub preserved: bool,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Attempt {
+    #[default]
+    Unknown,
+    Waiting,
+    Running,
+    Failed,
+    Complete,
+}
+
+/// All fields are safe for the read-only status view. Never retain file paths,
+/// backup credentials or raw stderr in the public record.
+#[derive(Debug, Serialize, Deserialize, Default)]
+pub struct Status {
+    pub since: Option<u64>,
+    pub attempt: Attempt,
+    pub attempted_at: Option<u64>,
+    pub pending: Option<String>,
+    pub last_success: Option<Point>,
+    pub last_drill: Option<u64>,
+    pub last_scrub: Option<u64>,
+    pub last_health_check: Option<u64>,
+    pub space_free: Option<u64>,
+    pub space_total: Option<u64>,
+    pub history: Vec<Point>,
+    pub alert_days: u64,
+    pub failure_notified: Option<u64>,
+}
+
+pub fn same_day(a: u64, b: u64) -> bool {
+    let local = |t: u64| {
+        DateTime::from_timestamp(t as i64, 0).map(|dt| dt.with_timezone(&Local).date_naive())
+    };
+    local(a).is_some() && local(a) == local(b)
+}
+
+pub fn due(last: Option<u64>, now: u64) -> bool {
+    last.is_none_or(|at| now.saturating_sub(at) >= 30 * 86400)
+}
+
+impl Status {
+    pub fn read(path: &Path) -> Result<Self> {
+        if !path.try_exists()? {
+            return Ok(Self::default());
+        }
+        let state: Self = read_json(path)?;
+        if let Some(id) = state.pending.as_ref() {
+            check_name(id)?;
+        }
+        Ok(state)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        write_json(path, self)?;
+        let file = File::open(path)?;
+        file.set_permissions(fs::Permissions::from_mode(0o644))?;
+        file.sync_all()?;
+        Ok(())
+    }
+
+    pub fn overdue(&mut self, now: u64) -> Option<u64> {
+        let start = self
+            .last_success
+            .as_ref()
+            .map(|p| p.created)
+            .or(self.since)?;
+        let age = now.saturating_sub(start) / 86400;
+        let next = if age >= 14 {
+            14
+        } else if age >= 7 {
+            7
+        } else {
+            0
+        };
+        if next <= self.alert_days {
+            return None;
+        }
+        self.alert_days = next;
+        Some(age)
+    }
+}
+
+pub fn path(dir: &Path, job: &str, id: &str) -> PathBuf {
+    dir.join(format!("{job}.{id}.json"))
+}
+
+pub fn lock(path: &Path) -> Result<File> {
+    let parent = path.parent().context("no state directory")?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o755)
+        .create(parent)?;
+    let md = fs::symlink_metadata(parent)?;
+    ensure!(
+        md.is_dir() && md.uid() == rustix::process::geteuid().as_raw() && md.mode() & 0o022 == 0,
+        "state directory must belong to the caller and not be writable by others"
+    );
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(path.with_extension("lock"))?;
+    lock.try_lock().context("job already running")?;
+    Ok(lock)
+}

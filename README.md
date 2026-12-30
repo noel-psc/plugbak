@@ -2,78 +2,79 @@
 
 Plug in. Back up. Unplug.
 
-给偶尔接上移动硬盘的 Linux 电脑做本地备份。系统快照用 Kopia 保存，个人资料按日期归档，恢复时可以直接打开目录挑选文件。
+给 Linux 电脑和偶尔接入的移动硬盘做本地备份。Rust 版提供两种任务：Kopia 系统快照和可直接浏览的资料归档。每个任务独立调度，同一目标一次只允许一个写入者。
 
-**当前可运行的是 Python 版。** 下文的安装和恢复步骤针对这一版。Rust 版仍在设计中，计划支持任意数量的任务、按目录保留历史和跨路径去重。
+**这是开发版，不要拿唯一副本试用。** 先用临时目录跑完一次备份和恢复，再用空白测试盘验收。Rust 版不接管旧脚本或 Python 版的配置、任务和归档格式。不要在旧仓库上试验登记或清理。
 
-- [设计与取舍](docs/design.md)：哪些内容永久保留，空间不足时怎么办，断电后如何判断备份结果。
-- [安全约束与验收](docs/safety.md)：S01–S18 的故障场景、通过条件，以及当前测试尚未覆盖的风险。
-- [术语表](GLOSSARY.md)：检查点和恢复点、退役和回收、内容共享和独立副本的区别。
+[设计与取舍](docs/design.md) · [S01–S18 安全约束与测试入口](docs/safety.md) · [术语表](GLOSSARY.md)
 
-## 当前版本
+## 不挂盘，先试一次
 
-Python 版使用两块可分别接入的移动硬盘。Kopia 备份 `/`，rsync 负责资料归档。
-
-每个任务开机五分钟后首次检查，退出十分钟后再检查。未接盘时等待，备份成功后当天不再重复挂盘。两项任务各有锁和 12 小时超时。首次运行和每隔 30 天还会抽样校验、恢复文件并执行只读 Btrfs scrub。第一次接盘请预留足够时间。
-
-## 使用条件
-
-- Linux、systemd、Python 3.11+、rsync、Kopia、smartmontools、btrfs-progs、util-linux、coreutils。桌面通知可选 `notify-send`。
-- 两块可信的单设备 Btrfs 文件系统，挂载点分别为 `/mnt/backup` 和 `/mnt/archive`。已挂载时必须是文件系统顶层。程序核对 UUID 和盘根目录的 `.backup-dispatch-id`，只卸载自己挂上的盘。标识用于防误操作，不能鉴别恶意仿冒盘。
-- root 已连接到 `/mnt/backup` 下的本地 Kopia 仓库。服务使用 `/root/.config/kopia/repository.config` 及仅 root 可读的 `/etc/kopia/backup.env`。仅 Kopia 服务读取该环境文件。请单独保存仓库密码和恢复所需配置。
-- 核对 Kopia 策略，排除备份目标、临时目录、虚拟文件系统及不需要的挂载，确认需要恢复的数据和 `/etc/hostname` 在快照内。系统快照覆盖范围取决于现有策略。恢复单个文件不能验证整机可启动性。
-- 资料归档以配置的普通用户运行。资料盘存储明文，硬链接可能跨日期共享同一文件，请把恢复文件复制到别处再编辑。对不可替代的资料另留异地副本。
-
-## 安装与迁移
-
-先运行 `python3 -B -m unittest discover -v`。新用户复制 `config.example.toml` 为 `config.local.toml`，填写用户名、源目录和两个文件系统 UUID，用 `lsblk -f` 逐一核对。配置中的目录名相对于 `source`。默认排除 `Documents/xwechat_files`。
-
-使用旧版 `/usr/local/bin/backup-dispatch.sh` 的用户可运行 `python3 -B migrate.py` 生成本地配置。它只读取旧脚本的默认值，环境文件中的覆盖项需另行核对。不要将本机配置、仓库配置或密码提交到 Git。
-
-以下命令由管理员在项目目录执行。安装会新增 `/usr/local/libexec/backup-dispatch/`、`/etc/backup-dispatch.toml`、`/etc/systemd/system/backup-dispatch@.service`、同名模板 timer 和 `backup-dispatch@kopia.service.d/repository.conf`，缺少挂载目录时会创建。已有安装会拒绝覆盖。旧脚本和服务文件保持原样。
+需要 Linux、Rust stable、OpenSSL 开发文件、pkg-config 和 rsync。使用普通用户执行以下 Bash 示例。临时目录所在的文件系统要留有至少 5% 可用空间。`directory` 模式只核对目录和标识，不提供物理设备身份、SMART 或自动挂载保证。
 
 ```bash
-sudo bash install.sh config.local.toml
+cargo build --locked
+bin=${CARGO_TARGET_DIR:-target}/debug/plugbak
+lab=$(mktemp -d)
+mkdir -p "$lab/home/docs" "$lab/disk"
+printf 'first version\n' > "$lab/home/docs/note"
+cat > "$lab/example.toml" <<EOF
+state_dir = "$lab/state"
+[targets.demo]
+type = "directory"
+path = "$lab/disk"
+id = "demo-disk"
+[jobs.notes]
+engine = "archive"
+target = "demo"
+source = "$lab/home"
+rules = [{path="docs", mode="archive"}]
+EOF
+pb() { "$bin" --config "$lab/example.toml" "$@"; }
+pb enroll demo
+pb run notes
+pb status notes
+pb verify notes
+pb history notes --json
+points=("$lab/disk/PlugBak/snapshots/notes/"*)
+pb restore notes "${points[0]##*/}" docs/note "$lab/recovered"
+cmp "$lab/home/docs/note" "$lab/recovered"
 ```
 
-迁移时先停旧定时器，等待已开始的任务自然结束。确认旧服务为 `inactive` 后再继续。首次安装可跳过这两行。
+`enroll` 接受目标名，`run`、`verify`、`restore`、`history` 和 `clean` 接受任务名。恢复时给出完整输出文件名，父目录须存在，已存在的文件不会被覆盖。资料归档支持单个文件或符号链接，Kopia 支持单个普通文件。
+
+## 状态与重试
+
+- `plugbak` 或 `plugbak status [任务名]` 读取主机最近一次记录，不挂盘、不启动任务。终端支持颜色；设置 `NO_COLOR` 可关闭。`--json` 用于脚本。`running` 表示上次记录处于执行阶段，意外终止后不代表进程仍在运行。
+- `plugbak history 任务名` 显示本机索引，不保证离线盘上的文件此刻仍可读。`run` 主动执行，若上次在提交窗口中断，先核对已有结果。资料归档的主机索引丢失时，可用 `verify` 从目标盘检查最近完整版本并重建索引。
+- `tick` 供定时器使用：每天备份一次，首次和每隔 30 天做恢复演练，Btrfs 盘另做只读 scrub。错过备份 7 天、14 天分别提醒。当天首次失败尝试通知配置的桌面用户。失败时查 journal；没有桌面会话时不要依赖通知。
+- `verify` 会实际还原样本到独立位置。资料归档还会核对该恢复点的完整清单；Kopia 会比对配置的稳定样本并执行 1% 文件抽样。抽样不证明整机可恢复。
+
+## 资料归档和清理
+
+使用[配置示例](config.example.toml)定义来源下的目录。`archive` 永久保护各版内容，`preserve` 限期保留修改历史并保护确认删除前的最后版本，`snapshot` 按天过期，`exclude` 停止采集。子目录具体规则优先。修改配置不会缩短先前已承诺的保护。最新完整恢复点不参加清理。
+
+- 直接浏览 `PlugBak/snapshots/任务名/恢复点ID/data/`。已经退役、仍受保护的文件在 `PlugBak/preserved/任务名/恢复点ID/data/`。请复制出来编辑，勿直接修改归档。
+- 程序比较内容后尝试在同一目标上使用写时复制。无法安全共享时保留独立文件，不以可写硬链接代替。去重不跨盘。资料归档为明文，清单校验用于发现意外损坏，不能抵御有权同时修改清单和数据的攻击者。
+- `plugbak clean 任务名` 连接目标并预览，不执行删除。检查每个版本的保护原因、引用数和过期逻辑字节数；`estimated_reclaimable_bytes: null` 表示无法准确估算物理释放量。只有明确决定清理时才使用 `plugbak clean 任务名 --confirm 本次令牌`。来源、历史或规则变化会使旧令牌失效。中断后用 `run` 核对并恢复已授权的退役事务。
+- 自动清理仅在当前可用空间低于 10% 时尝试，目标 15%。预计写入后不足 5% 则停止；无法安全回收时需要人工整理或扩容。保全区不自动二次淘汰，混合策略下部分文件可能保留得更久。
+
+## 登记移动盘与启用定时任务
+
+只使用可信的单设备 Btrfs 文件系统，填写实际 UUID、独立目标标识和已存在的挂载目录。私有挂载需要系统权限；借用的现有顶层挂载会保留。写入前检查 SMART 和 Btrfs 错误计数。不能确认磁盘健康时会停止，包括不支持 SMART 的 USB 桥。请自行确认设备上的所有任务和挂载均已结束，再拔盘。
+
+系统模式需要 systemd、util-linux、btrfs-progs、smartmontools 和 rsync，桌面通知需 `notify-send`。资料归档会以 `archive_user` 身份操作。Kopia 任务需要 Kopia 0.23.1、本地文件系统仓库及至少 64 GiB 可用空间。核实仓库位于指定盘上，策略排除了备份目标、临时目录和不需要的挂载，且包含 `sample`。另存仓库密码。Kopia 自行决定快照保留，不能用 `clean` 管理。
+
+先复制 `config.example.toml` 为 `plugbak.local.toml`，删掉不需要的任务和目标，填写实际值。该文件安装后普通用户可读，不可存放凭据。Kopia 密码仅放在对应任务的 `/etc/plugbak/任务名.env`，键为 `KOPIA_PASSWORD`，权限为 root 所有、0600。不要让两代调度任务同时管理同一目标。
+
+下面的安装由管理员手动执行。安装脚本拒绝覆盖 `/usr/local/bin/plugbak`、`/etc/plugbak.toml` 和 `/etc/systemd/system/plugbak@.{service,timer}`，不自动挂载、登记或启用任务。登记会在盘上创建 `.plugbak-id` 和资料归档目录，在主机状态目录保存登记记录。
 
 ```bash
-sudo systemctl disable --now backup-dispatch.timer
-systemctl show backup-dispatch.service -p ActiveState -p Result
+cargo build --release --locked
+sudo bash install.sh "${CARGO_TARGET_DIR:-target}/release/plugbak" plugbak.local.toml
+sudo plugbak enroll media
+sudo systemctl start plugbak@personal.service
+journalctl -u plugbak@personal.service --since today
 ```
 
-接入两块盘。以下两步会在核对过 UUID 的磁盘上创建标识文件，在资料盘创建归档目录，在主机 `/var/lib/backup-dispatch/` 保存状态。遇到不匹配的标识会停止。每步成功后再执行下一步。
-
-```bash
-sudo /usr/bin/python3 -IB /usr/local/libexec/backup-dispatch/dispatch.py kopia --enroll
-sudo /usr/bin/python3 -IB /usr/local/libexec/backup-dispatch/dispatch.py archive --enroll
-sudo systemctl enable --now backup-dispatch@kopia.timer backup-dispatch@archive.timer
-sudo systemctl start --no-block backup-dispatch@kopia.service backup-dispatch@archive.service
-```
-
-旧盘的 `versions/` 保留原样。迁移首次归档可使用旧 `LAST-SYNC.txt` 指向的目录作为硬链接来源。PlugBak 只清理 `backup-dispatch/` 下自己发布的归档。每次归档会读取源文件计算 SHA-256，首次迁移还需要读取旧文件，比平时的增量复制慢。校验通过后，临时目录和清单一起改名为正式日期目录。断电留下的 `.partial-` 和 `.retiring-` 目录不参与恢复点选择，排查后再人工处理。
-
-回退时停用两个新版 timer，等两个服务退出后再启用旧 timer。不要同时启用两代任务。新版的备份和状态可保留，旧程序不会读取这些状态。
-
-```bash
-sudo systemctl disable --now backup-dispatch@kopia.timer backup-dispatch@archive.timer
-systemctl show backup-dispatch@kopia.service backup-dispatch@archive.service -p ActiveState
-# 仅在两项均已退出，且原先安装了旧任务时执行
-sudo systemctl enable --now backup-dispatch.timer
-```
-
-## 验收与恢复
-
-每日写入前检查 SMART 和 Btrfs 设备错误计数。明确不支持 SMART 的 USB 桥接设备会留下警告，继续检查 Btrfs。磁盘健康检查失败、设备有错误计数或结果无法判定时任务停止。Kopia 创建快照前要求至少 64 GiB 可用。恢复演练会校验 1% 的文件并恢复快照中的 `/etc/hostname`，与当前主机比较。更改主机名后应留意这一项。
-
-```bash
-systemctl list-timers 'backup-dispatch@*'
-journalctl -u backup-dispatch@kopia.service -u backup-dispatch@archive.service --since today
-```
-
-日志分别记录 `backup complete`、`restore drill complete` 和 `scrub complete`。未接盘会等待，服务正常退出也可能当天没有新备份。按任务和 UUID 区分的 JSON 状态中，`backup`、`drill`、`scrub` 分别记录最近成功日期。任务失败返回非零，当天首次失败尝试发送桌面通知。距上次成功或首次登记达到 7 天、14 天时各提醒一次。没有桌面会话时查看 journal。
-
-资料盘从 `backup-dispatch/versions/日期/` 复制文件。清理旧快照前，程序将仍需保留的历史内容放进 `backup-dispatch/preserved/日期/`。Python 版按**扣除预计写入量后的剩余空间**判断是否低于 10%，低于时尝试清理至预计剩余 15%，保护最近 14 个版本和各年最后一个版本。保留独有内容会限制能释放的空间。预计写入后无法留出 5% 时需要扩容或人工整理。硬盘损坏、文件被篡改或空间不足时，先保留现场，查看失败原因。
-
-系统盘通过 Kopia 选中相应日期的快照，恢复到新的空目录，核对文件再替换原件。建议定期在另一台机器上尝试用保存的密码连接仓库，检查关键目录并实际打开恢复文件。需要裸机恢复时，还要单独准备分区、引导和系统重建方案。
+手动核对恢复样本后，再运行 `sudo systemctl enable --now plugbak@personal.timer`。每个实例开机五分钟后首次检查，退出十分钟后再检查。要停用，执行 `sudo systemctl disable --now plugbak@personal.timer` 并等待已启动的任务自然结束。这不会删除归档、配置或主机状态。切回旧方案前先确认没有新任务正在使用磁盘。

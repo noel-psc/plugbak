@@ -1,5 +1,5 @@
 [Unit]
-Description=Check removable %i backup disk
+Description=Check removable disk for PlugBak job %i
 
 [Timer]
 OnBootSec=5min

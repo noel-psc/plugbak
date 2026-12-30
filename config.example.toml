@@ -1,6 +1,37 @@
-user = "alice"
+# Host-side index. Keep outside the backup target and source directories.
+state_dir = "/var/lib/plugbak"
+archive_user = "alice"
+notify_user = "alice"
+
+[targets.media]
+type = "btrfs"
+path = "/mnt/archive"
+uuid = "00000000-0000-4000-8000-000000000001"
+id = "personal-media"
+
+[jobs.personal]
+engine = "archive"
+target = "media"
 source = "/home/alice"
-folders = ["Documents", "Pictures", "Videos", "Music"]
-exclude_wechat = true
-archive_uuid = "00000000-0000-4000-8000-000000000001"
-kopia_uuid = "00000000-0000-4000-8000-000000000002"
+rules = [
+    {path = "Documents", mode = "archive"},
+    {path = "Documents/xwechat_files", mode = "exclude"},
+    {path = "Pictures", mode = "archive"},
+    {path = "Videos", mode = "preserve", days = 180},
+    {path = "Music", mode = "snapshot", days = 90},
+]
+
+# Optional, independent Kopia job. Set repository policy and exclusions first.
+# Put KOPIA_PASSWORD only in /etc/plugbak/system.env (root, mode 0600).
+[targets.system]
+type = "btrfs"
+path = "/mnt/backup"
+uuid = "00000000-0000-4000-8000-000000000002"
+id = "system-snapshots"
+
+[jobs.system]
+engine = "kopia"
+target = "system"
+source = "/"
+config = "/root/.config/kopia/repository.config"
+sample = "etc/hostname"

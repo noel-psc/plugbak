@@ -17,6 +17,11 @@ jobs:
           dpkg-deb -x kopia.deb tools
           echo "$PWD/tools/usr/bin" >> "$GITHUB_PATH"
       - run: kopia --version && rsync --version
-      - run: python3 -B -m unittest discover -v
-      - run: systemd-analyze verify systemd/backup-dispatch@.service systemd/backup-dispatch@.timer
-      - run: bash -n install.sh
+      - run: rustup update stable --no-self-update && rustup default stable
+      - run: rustup component add rustfmt clippy
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --all-targets --features fault-injection -- -D warnings
+      - run: cargo test --locked --features fault-injection
+      - run: cargo build --locked
+      - run: bash tests/units.sh
+      - run: bash -n install.sh && bash -n tests/powercut.sh

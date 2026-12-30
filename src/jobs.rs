@@ -1,0 +1,369 @@
+use crate::{
+    config::{Config, Job},
+    state::{self, Attempt, Point, Status},
+    worker::{self, Action},
+};
+use anyhow::{Context, Result, bail, ensure};
+use plugbak::{
+    archive::space,
+    disk::{Target, Volume},
+    fault,
+};
+use serde_json::{Value, json};
+use std::{
+    fs::File,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+fn sync(volume: &Volume) -> Result<()> {
+    volume.check()?;
+    fault("target-sync")?;
+    rustix::fs::syncfs(File::open(volume.root())?)?;
+    volume.check()
+}
+
+fn notify(cfg: &Config, message: &str, urgent: bool) {
+    eprintln!("{message}");
+    let Some(user) = &cfg.notify_user else {
+        return;
+    };
+    let Ok(uid) = worker::uid(user) else {
+        return;
+    };
+    let runtime = format!("/run/user/{uid}");
+    if !Path::new(&runtime).join("bus").exists() {
+        return;
+    }
+    let caller = rustix::process::geteuid();
+    let mut command = Command::new("timeout");
+    command.arg("5");
+    if caller.is_root() {
+        command.args(["runuser", "-u", user, "--"]);
+    } else if caller.as_raw() != uid {
+        return;
+    }
+    // The desktop session must never receive repository secrets.
+    let _ = command
+        .env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin:/bin")
+        .arg("env")
+        .arg(format!("XDG_RUNTIME_DIR={runtime}"))
+        .arg(format!("DBUS_SESSION_BUS_ADDRESS=unix:path={runtime}/bus"))
+        .args([
+            "notify-send",
+            "-u",
+            if urgent { "critical" } else { "normal" },
+            "PlugBak",
+            message,
+        ])
+        .status();
+}
+
+pub fn enroll(cfg: &Config, key: &str, now: u64) -> Result<Value> {
+    let target = cfg.targets.get(key).context("unknown target")?;
+    let jobs: Vec<_> = cfg.jobs.iter().filter(|(_, j)| j.target() == key).collect();
+    ensure!(!jobs.is_empty(), "target has no jobs");
+    target
+        .mounted(true, |vol| {
+            if let Some((name, _)) = jobs.iter().find(|(_, j)| matches!(j, Job::Archive { .. })) {
+                worker::perform(cfg, vol, name, now, Action::Enroll)?;
+            }
+            sync(vol)
+        })?
+        .context("target offline; enrollment requires a connected device")?;
+    // Failed enrollment must not start the overdue timer.
+    for (name, _) in jobs {
+        let path = state::path(&cfg.state_dir, name, target.id());
+        let _lease = state::lock(&path)?;
+        let mut s = Status::read(&path)?;
+        s.since.get_or_insert(now);
+        s.save(&path)?;
+    }
+    Ok(json!({"enrolled":key}))
+}
+
+pub struct Task<'a> {
+    pub cfg: &'a Config,
+    pub name: &'a str,
+    pub job: &'a Job,
+    pub target: &'a Target,
+    pub now: u64,
+    pub path: PathBuf,
+}
+
+impl<'a> Task<'a> {
+    pub fn new(cfg: &'a Config, name: &'a str, now: u64) -> Result<Self> {
+        let (job, target) = cfg.job(name)?;
+        Ok(Self {
+            cfg,
+            name,
+            job,
+            target,
+            now,
+            path: state::path(&cfg.state_dir, name, target.id()),
+        })
+    }
+
+    pub fn query(&self) -> Result<Value> {
+        let mut public = serde_json::to_value(Status::read(&self.path)?)?;
+        public["job"] = self.name.into();
+        public["target"] = self.job.target().into();
+        public["schema"] = 1.into();
+        Ok(public)
+    }
+
+    pub fn restore(&self, id: &str, relative: &Path, output: &Path) -> Result<Value> {
+        plugbak::check_name(id)?;
+        plugbak::check_relative(relative)?;
+        let output = std::path::absolute(output)?;
+        self.target
+            .mounted(false, |vol| {
+                let dir = output
+                    .parent()
+                    .context("missing restore parent")?
+                    .canonicalize()?;
+                ensure!(
+                    !dir.starts_with(vol.root().canonicalize()?),
+                    "restore outside the backup target"
+                );
+                if let Some(k) = self.job.kopia() {
+                    k.restore(vol.root(), id, relative, &output)?;
+                } else {
+                    worker::perform(
+                        self.cfg,
+                        vol,
+                        self.name,
+                        self.now,
+                        Action::Restore {
+                            id: id.into(),
+                            relative: relative.to_owned(),
+                            output,
+                        },
+                    )?;
+                }
+                vol.check()?;
+                Ok(json!({"restored_from":id}))
+            })?
+            .context("target offline")
+    }
+
+    pub fn clean(&self, confirmation: Option<String>) -> Result<Value> {
+        ensure!(
+            matches!(self.job, Job::Archive { .. }),
+            "Kopia manages its own retention"
+        );
+        let preview = confirmation.is_none();
+        let _lease = if preview {
+            None
+        } else {
+            Some(state::lock(&self.path)?)
+        };
+        let mut s = Status::read(&self.path)?;
+        ensure!(
+            s.pending.is_none(),
+            "retry the unfinished backup before cleanup"
+        );
+        self.target
+            .mounted(false, |vol| {
+                if !preview {
+                    vol.health(false)?;
+                }
+                let out = worker::perform(
+                    self.cfg,
+                    vol,
+                    self.name,
+                    self.now,
+                    Action::Clean { confirmation },
+                )?;
+                if !preview {
+                    sync(vol)?;
+                    s.history = out.history;
+                    s.save(&self.path)?;
+                }
+                out.plan.context("missing cleanup report")
+            })?
+            .context("target offline")
+    }
+
+    fn backup(&self, vol: &Volume, s: &mut Status) -> Result<()> {
+        if s.pending.is_none() {
+            let mut random = [0; 16];
+            openssl::rand::rand_bytes(&mut random)?;
+            let request = format!(
+                "r{:020}-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_nanos(),
+                &plugbak::hash(&random)[..24]
+            );
+            s.pending = Some(request);
+            s.save(&self.path)?;
+        }
+        let id = s.pending.clone().context("missing transaction id")?;
+        let point = if let Some(k) = self.job.kopia() {
+            let capacity = space(vol.root(), 0)?;
+            ensure!(
+                capacity.available >= 64 * 1024 * 1024 * 1024,
+                "Kopia requires 64 GiB available"
+            );
+            let id = k.backup(vol.root(), &id)?;
+            Point {
+                id,
+                created: self.now,
+                preserved: false,
+            }
+        } else {
+            let action = Action::Backup {
+                id,
+                acknowledged: s.last_success.as_ref().map(|p| p.id.clone()),
+            };
+            let out = worker::perform(self.cfg, vol, self.name, self.now, action)?;
+            let p = out
+                .point
+                .context("archive worker did not return a restore point")?;
+            ensure!(!p.preserved, "retired versions are not new restore points");
+            sync(vol)?;
+            s.history = out.history;
+            return self.commit(vol, s, p);
+        };
+        sync(vol)?;
+        s.history.retain(|p| p.id != point.id);
+        s.history.push(point.clone());
+        self.commit(vol, s, point)
+    }
+
+    fn commit(&self, vol: &Volume, s: &mut Status, p: Point) -> Result<()> {
+        vol.check()?;
+        s.last_success = Some(p);
+        s.pending = None;
+        s.alert_days = 0;
+        s.save(&self.path)
+    }
+
+    fn drill(&self, vol: &Volume, s: &mut Status) -> Result<()> {
+        let id = s.last_success.as_ref().map(|p| p.id.clone());
+        if let Some(k) = self.job.kopia() {
+            fault("drill")?;
+            k.drill(
+                vol.root(),
+                id.as_deref().context("no recorded Kopia snapshot")?,
+            )?;
+        } else {
+            let out = worker::perform(self.cfg, vol, self.name, self.now, Action::Verify { id })?;
+            sync(vol)?;
+            s.history = out.history;
+            if s.last_success.is_none() && s.pending.is_none() {
+                s.last_success = out.point;
+            }
+        }
+        vol.check()?;
+        s.last_drill = Some(self.now);
+        s.save(&self.path)
+    }
+
+    pub fn execute(&self, mode: Mode) -> Result<Value> {
+        let _lease = state::lock(&self.path)?;
+        let mut s = Status::read(&self.path)?;
+        let now = self.now;
+        let physical = matches!(self.target, Target::Btrfs { .. });
+        let automatic = mode == Mode::Tick;
+        if let Some(days) = s.overdue(now) {
+            notify(
+                self.cfg,
+                &format!("{}: {days} days without a successful backup", self.name),
+                days >= 14,
+            );
+            s.save(&self.path)?;
+        }
+        if let Some(p) = &s.last_success {
+            ensure!(now >= p.created, "clock earlier than last backup");
+        }
+        let backup = mode == Mode::Run
+            || (automatic
+                && (s.pending.is_some()
+                    || s.last_success
+                        .as_ref()
+                        .is_none_or(|p| !state::same_day(p.created, now))));
+        let verify = mode == Mode::Verify || (automatic && state::due(s.last_drill, now));
+        let scrub = automatic && physical && state::due(s.last_scrub, now);
+        if !backup && !verify && !scrub {
+            return self.query();
+        }
+        let result = self.target.mounted(false, |vol| {
+            s.since.get_or_insert(now);
+            s.attempt = Attempt::Running;
+            s.attempted_at = Some(now);
+            s.save(&self.path)?;
+            if physical {
+                vol.health(false)?;
+                s.last_health_check = Some(now);
+            }
+            if backup {
+                self.backup(vol, &mut s)?;
+            }
+            if verify {
+                self.drill(vol, &mut s)?;
+            }
+            if scrub {
+                vol.health(true)?;
+                vol.check()?;
+                s.last_scrub = Some(now);
+            }
+            let capacity = space(vol.root(), 0)?;
+            s.space_free = Some(capacity.available);
+            s.space_total = Some(capacity.total);
+            vol.check()
+        });
+        match result {
+            Ok(Some(())) => {
+                s.attempt = Attempt::Complete;
+                s.save(&self.path)?;
+                if automatic && backup {
+                    notify(
+                        self.cfg,
+                        &format!(
+                            "{}: backup complete. Check mounts before unplugging.",
+                            self.name
+                        ),
+                        false,
+                    );
+                }
+            }
+            Ok(None) => {
+                if s.attempt != Attempt::Waiting {
+                    s.attempt = Attempt::Waiting;
+                    s.attempted_at = Some(now);
+                    s.save(&self.path)?;
+                }
+                if !automatic {
+                    bail!("target offline");
+                }
+            }
+            Err(error) => {
+                s.attempt = Attempt::Failed;
+                s.attempted_at = Some(now);
+                if s.failure_notified
+                    .is_none_or(|last| !state::same_day(last, now))
+                {
+                    notify(
+                        self.cfg,
+                        &format!("{}: job failed; check the journal", self.name),
+                        true,
+                    );
+                    s.failure_notified = Some(now);
+                }
+                s.save(&self.path)?;
+                return Err(error);
+            }
+        }
+        self.query()
+    }
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+pub enum Mode {
+    Run,
+    Tick,
+    Verify,
+}

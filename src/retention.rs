@@ -220,11 +220,15 @@ fn select(base: &Path, job: &str, now: u64, points: &[Snapshot]) -> Result<Plan>
     Ok(plan)
 }
 
-fn planning_input(base: &Path, job: &str) -> Result<Vec<Snapshot>> {
-    ensure!(
-        phase(base, job)?.is_none(),
-        "recover the interrupted retirement first"
-    );
+fn ensure_idle(base: &Path, job: &str) -> Result<()> {
+    check_name(job)?;
+    if let Some(owner) = pending_job(base)? {
+        anyhow::bail!("recover the interrupted retirement for job {owner} first");
+    }
+    Ok(())
+}
+
+fn planning_input(base: &Path) -> Result<Vec<Snapshot>> {
     let points = all_snapshots(base)?;
     let mut seen = BTreeSet::new();
     for p in &points {
@@ -238,12 +242,14 @@ fn planning_input(base: &Path, job: &str) -> Result<Vec<Snapshot>> {
 }
 
 pub fn preview(base: &Path, job: &str, now: u64) -> Result<Plan> {
-    select(base, job, now, &planning_input(base, job)?)
+    ensure_idle(base, job)?;
+    select(base, job, now, &planning_input(base)?)
 }
 
 pub fn apply(base: &Path, job: &str, now: u64, token: &str) -> Result<()> {
+    ensure_idle(base, job)?;
     ensure!(!token.trim().is_empty(), "cleanup needs a preview token");
-    let points = planning_input(base, job)?;
+    let points = planning_input(base)?;
     let plan = select(base, job, now, &points)?;
     ensure!(token == plan.token, "cleanup plan changed; preview again");
     if plan.versions.is_empty() {
@@ -258,10 +264,11 @@ pub fn apply(base: &Path, job: &str, now: u64, token: &str) -> Result<()> {
 /// Under the same exclusive lease, retire at most the original eligible set.
 /// Re-measure actual capacity after each point, even when all its extents are shared.
 pub fn automatic(base: &Path, job: &str, now: u64) -> Result<()> {
+    ensure_idle(base, job)?;
     if !crate::archive::space(base, 0)?.needs_cleanup() {
         return Ok(());
     }
-    let mut points = planning_input(base, job)?;
+    let mut points = planning_input(base)?;
     let plan = select(base, job, now, &points)?;
     if plan.versions.is_empty() {
         return Ok(());
@@ -315,23 +322,41 @@ fn directory(base: &Path, path: &Path) -> Result<Option<u64>> {
     Ok(Some(m.ino()))
 }
 
-fn phase(base: &Path, job: &str) -> Result<Option<&'static str>> {
-    check_name(job)?;
+/// A retirement binds the inventory of every job. Under the target lease,
+/// only its owner may resume it before another writer changes that inventory.
+pub fn pending_job(base: &Path) -> Result<Option<String>> {
+    Ok(pending_transaction(base)?.map(|(txn, _)| txn.job))
+}
+
+fn pending_transaction(base: &Path) -> Result<Option<(Transaction, bool)>> {
     let parent = base.join("retention");
-    let root = parent.join(job);
-    if directory(base, &parent)?.is_none() || directory(base, &root)?.is_none() {
-        return Ok(None);
-    }
     let mut found = None;
-    for name in [PENDING, PURGING] {
-        let path = root.join(name);
-        if let Some(m) = metadata(&path)? {
+    for job in crate::children(base, &parent)? {
+        let root = parent.join(&job);
+        same_mount(base, &root)?;
+        for entry in fs::read_dir(&root)? {
+            let entry = entry?;
+            let path = entry.path();
             same_mount(base, &path)?;
+            let name = entry.file_name();
+            let name = name.to_str().context("invalid retirement entry")?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                // Interrupted preparation may leave an unpublished workspace.
+                check_workspace(name)?;
+                continue;
+            }
             ensure!(
-                m.is_file() && found.is_none(),
-                "invalid or conflicting retirement journals"
+                kind.is_file() && matches!(name, PENDING | PURGING),
+                "unexpected retirement entry {path:?}"
             );
-            found = Some(name);
+            ensure!(
+                found.is_none(),
+                "conflicting retirement journals at {path:?}"
+            );
+            let txn = read_transaction(base, &job, &path)
+                .with_context(|| format!("invalid retirement journal for job {job}"))?;
+            found = Some((txn, name == PURGING));
         }
     }
     Ok(found)
@@ -627,13 +652,18 @@ fn verify_partial(base: &Path, path: &Path, item: &Retirement) -> Result<()> {
     Ok(())
 }
 
-pub fn recover(base: &Path, job: &str) -> Result<()> {
-    let Some(state) = phase(base, job)? else {
-        return Ok(());
-    };
-    let purging = state == PURGING;
-    let root = base.join("retention").join(job);
-    let (checksum, txn): (String, Transaction) = read_json(&root.join(state))?;
+fn check_workspace(name: &str) -> Result<()> {
+    check_name(name)?;
+    ensure!(
+        name.strip_prefix("txn-")
+            .is_some_and(|suffix| !suffix.is_empty()),
+        "invalid retirement workspace {name:?}"
+    );
+    Ok(())
+}
+
+fn read_transaction(base: &Path, job: &str, path: &Path) -> Result<Transaction> {
+    let (checksum, txn): (String, Transaction) = read_json(path)?;
     ensure!(
         fingerprint(&txn)? == checksum,
         "invalid retirement journal checksum"
@@ -642,11 +672,22 @@ pub fn recover(base: &Path, job: &str) -> Result<()> {
         txn.job == job && txn.repository == fs::metadata(base)?.ino(),
         "wrong retirement target"
     );
-    check_name(&txn.work)?;
+    check_workspace(&txn.work)?;
+    ensure!(!txn.retiring.is_empty(), "empty retirement journal");
+    Ok(txn)
+}
+
+pub fn recover(base: &Path, job: &str) -> Result<()> {
+    check_name(job)?;
+    let Some((txn, purging)) = pending_transaction(base)? else {
+        return Ok(());
+    };
     ensure!(
-        txn.work.starts_with("txn-") && !txn.retiring.is_empty(),
-        "invalid retirement workspace"
+        txn.job == job,
+        "recover the interrupted retirement for job {} first",
+        txn.job
     );
+    let root = base.join("retention").join(job);
     let work = root.join(&txn.work);
     // A previous rename may have completed just before a parent sync failed.
     // Re-establish durability before relying on either journal phase.

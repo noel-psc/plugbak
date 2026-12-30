@@ -1,5 +1,8 @@
 //! Kopia 0.23 filesystem repositories. The caller holds the volume lease for each operation.
-use crate::{check_name, check_relative, digest, digest_file, publish, read_json, same_mount};
+use crate::{
+    SAFE, check_name, check_relative, digest, digest_file, disk::Volume, publish, read_json,
+    sync_dir,
+};
 use anyhow::{Context, Result, ensure};
 use rustix::fs::{self as sys, Mode, OFlags, ResolveFlags};
 use serde::{Deserialize, Serialize, de::IgnoredAny};
@@ -8,18 +11,28 @@ use std::{
     fs::{File, Permissions},
     os::{
         fd::AsRawFd,
-        unix::{fs::PermissionsExt, process::CommandExt},
+        unix::{
+            fs::{MetadataExt, PermissionsExt},
+            process::CommandExt,
+        },
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
-use tempfile::{Builder, TempDir};
+use tempfile::{Builder, NamedTempFile, TempDir};
 
 #[derive(Clone, Debug)]
 pub struct Kopia {
     pub config: PathBuf,
     pub source: PathBuf,
     pub sample: PathBuf,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Committed {
+    pub id: String,
+    /// UNIX seconds of the stored snapshot's startTime, including on retries.
+    pub created: u64,
 }
 
 // Only forward local storage options and client identity. A persisted list or
@@ -54,8 +67,83 @@ struct Filesystem {
     options: serde_json::Map<String, Value>,
 }
 
+// The host keeps this record independently of both the removable repository
+// and Kopia's own config (which can be regenerated when reconnecting).
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Binding {
+    path: PathBuf,
+    unique_id: String,
+}
+
+fn storage(vol: &Volume, path: &Path) -> Result<File> {
+    let relative = path
+        .strip_prefix(vol.root().canonicalize()?)
+        .context("Kopia repository outside checked volume")?;
+    let root = File::open(vol.root())?;
+    if relative.as_os_str().is_empty() {
+        return Ok(root);
+    }
+    Ok(File::from(
+        sys::openat2(
+            root,
+            relative,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            SAFE,
+        )
+        .context("opening Kopia storage on checked volume")?,
+    ))
+}
+
+// Kopia 0.23.1 exposes the same 32 bytes as `repository status`'s uniqueIDHex
+// in the public format blob. No password or cached repository connection needed.
+fn repository_id(directory: &File) -> Result<String> {
+    #[derive(Deserialize)]
+    struct Format {
+        tool: String,
+        #[serde(rename = "uniqueID")]
+        unique_id: String,
+        #[serde(flatten)]
+        other: std::collections::BTreeMap<String, IgnoredAny>,
+    }
+    let file = File::from(
+        sys::openat2(
+            directory,
+            "kopia.repository.f",
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+            SAFE,
+        )
+        .context("opening Kopia repository format")?,
+    );
+    ensure!(
+        file.metadata()?.is_file(),
+        "invalid Kopia repository format file"
+    );
+    let format: Format = serde_json::from_reader(std::io::BufReader::new(file))
+        .map_err(|_| anyhow::anyhow!("invalid Kopia repository format"))?;
+    let id = format.unique_id;
+    ensure!(
+        format.tool == "https://github.com/kopia/kopia"
+            && !format
+                .other
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("uniqueID"))
+            && id.len() == 44
+            && id.ends_with('=')
+            && id.as_bytes()[..43]
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/')),
+        "invalid Kopia repository identity"
+    );
+    Ok(id)
+}
+
 struct Repository<'a> {
     job: &'a Kopia,
+    vol: &'a Volume<'a>,
+    binding: Binding,
     connection: Connection,
     session: TempDir,
     directory: File,
@@ -120,30 +208,55 @@ impl Kopia {
         self.connection().map(drop)
     }
 
-    fn open(&self, root: &Path) -> Result<Repository<'_>> {
-        let mut connection = self.connection()?;
-        let path = &connection.storage.config.path;
-        // Match against the physical location, then keep using the inherited
-        // volume descriptor even if the mountpoint is replaced during Kopia.
-        let relative = path
-            .strip_prefix(root.canonicalize()?)
-            .context("Kopia repository outside checked volume")?;
-        same_mount(root, &root.join(relative))?;
-        let volume = File::open(root)?;
-        let directory = if relative.as_os_str().is_empty() {
-            volume
-        } else {
-            File::from(
-                sys::openat2(
-                    &volume,
-                    relative,
-                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                    Mode::empty(),
-                    ResolveFlags::BENEATH | ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS,
-                )
-                .context("opening Kopia storage on checked volume")?,
-            )
+    fn binding_path(&self, vol: &Volume) -> Result<PathBuf> {
+        ensure!(
+            self.config.canonicalize()? == self.config
+                && !self.config.starts_with(vol.root().canonicalize()?),
+            "keep the Kopia configuration on the host outside the target, without symlinks"
+        );
+        let mut path = self.config.as_os_str().to_owned();
+        path.push(".plugbak-id");
+        Ok(path.into())
+    }
+
+    pub fn enroll(&self, vol: &Volume) -> Result<()> {
+        vol.check()?;
+        let path = self.connection()?.storage.config.path;
+        let directory = storage(vol, &path)?;
+        let binding = Binding {
+            path,
+            unique_id: repository_id(&directory)?,
         };
+        let record = self.binding_path(vol)?;
+        let parent = record
+            .parent()
+            .context("missing Kopia configuration directory")?;
+        match record.symlink_metadata() {
+            Ok(_) => ensure!(
+                read_json::<Binding>(&record)? == binding,
+                "Kopia repository differs from enrollment"
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut temp = NamedTempFile::new_in(parent)?;
+                serde_json::to_writer(&mut temp, &binding)?;
+                temp.as_file().sync_all()?;
+                vol.check()?;
+                temp.persist_noclobber(&record)?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+        sync_dir(parent)
+    }
+
+    fn open<'a>(&'a self, vol: &'a Volume) -> Result<Repository<'a>> {
+        let mut connection = self.connection()?;
+        let binding: Binding = read_json(&self.binding_path(vol)?)
+            .context("missing or unreadable Kopia enrollment")?;
+        ensure!(
+            binding.path == connection.storage.config.path,
+            "Kopia storage path differs from enrollment"
+        );
+        let directory = storage(vol, &binding.path)?;
         connection.storage.config.path = fd_path(&directory);
         let session = Builder::new()
             .permissions(Permissions::from_mode(0o700))
@@ -154,19 +267,22 @@ impl Kopia {
         )?;
         Ok(Repository {
             job: self,
+            vol,
+            binding,
             connection,
             session,
             directory,
         })
     }
 
-    pub fn backup(&self, root: &Path, run_id: &str) -> Result<String> {
+    pub fn backup(&self, vol: &Volume, run_id: &str) -> Result<Committed> {
         check_name(run_id)?;
-        let repo = self.open(root)?;
+        let repo = self.open(vol)?;
         let tag = format!("--tags=plugbak:{run_id}");
         if let Some(previous) = repo.tagged(&tag, run_id)? {
-            repo.verify(&previous.id)?;
-            return Ok(previous.id);
+            let committed = previous.into_commit()?;
+            repo.verify(&committed.id)?;
+            return Ok(committed);
         }
         ensure!(!repo.connection.readonly, "Kopia repository is read-only");
         ensure!(
@@ -194,11 +310,11 @@ impl Kopia {
             committed.id == created.id && committed.root.obj == object,
             "Kopia committed a different snapshot"
         );
-        Ok(committed.id)
+        committed.into_commit()
     }
 
-    pub fn drill(&self, root: &Path, id: &str) -> Result<()> {
-        let repo = self.open(root)?;
+    pub fn drill(&self, vol: &Volume, id: &str) -> Result<()> {
+        let repo = self.open(vol)?;
         let restored = repo.recover(id, &self.sample, repo.session.path())?;
         let sample = File::from(
             sys::openat2(
@@ -219,7 +335,7 @@ impl Kopia {
 
     pub fn restore(
         &self,
-        root: &Path,
+        vol: &Volume,
         id: &str,
         relative: &Path,
         destination: &Path,
@@ -248,7 +364,7 @@ impl Kopia {
             matches!(target.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
             "restore destination exists or is inaccessible: {destination:?}"
         );
-        let repo = self.open(root)?;
+        let repo = self.open(vol)?;
         let stage = Builder::new()
             .permissions(Permissions::from_mode(0o700))
             .tempdir_in(&pinned)?;
@@ -261,6 +377,7 @@ impl Kopia {
 #[serde(rename_all = "camelCase")]
 struct Manifest {
     id: String,
+    start_time: String,
     source: Source,
     #[serde(default)]
     incomplete: String,
@@ -268,6 +385,20 @@ struct Manifest {
     #[serde(rename = "rootEntry")]
     root: Root,
     stats: Option<Stats>,
+}
+
+impl Manifest {
+    fn into_commit(self) -> Result<Committed> {
+        let time = chrono::DateTime::parse_from_rfc3339(&self.start_time)
+            .context("invalid Kopia snapshot time")?;
+        Ok(Committed {
+            id: self.id,
+            created: time
+                .timestamp()
+                .try_into()
+                .context("Kopia snapshot predates UNIX epoch")?,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -340,15 +471,34 @@ impl Repository<'_> {
         cmd
     }
 
+    fn check_storage(&self) -> Result<()> {
+        // The child uses the pinned directory. Also reject a path which no
+        // longer names that directory, even if the old descriptor still works.
+        let current = storage(self.vol, &self.binding.path)?;
+        let here = current.metadata()?;
+        let pinned = self.directory.metadata()?;
+        ensure!(
+            here.dev() == pinned.dev()
+                && here.ino() == pinned.ino()
+                && repository_id(&current)? == self.binding.unique_id,
+            "Kopia repository differs from enrollment"
+        );
+        Ok(())
+    }
+
     fn run(&self, command: &mut Command) -> Result<Vec<u8>> {
+        self.vol.inherit(command)?;
+        self.check_storage()?;
         let out = command.output().context("starting Kopia")?;
         // With progress disabled and log-level=error, diagnostics are failures.
+        // Do not pass raw CLI output through to job status or notifications.
+        ensure!(out.status.success(), "Kopia exited with {}", out.status);
         ensure!(
-            out.status.success() && out.stderr.iter().all(u8::is_ascii_whitespace),
-            "Kopia {}: {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
+            out.stderr.iter().all(u8::is_ascii_whitespace),
+            "Kopia reported an error"
         );
+        self.vol.check()?;
+        self.check_storage()?;
         Ok(out.stdout)
     }
 
@@ -363,7 +513,6 @@ impl Repository<'_> {
             "list",
             "--json",
             "--all",
-            // Never treat a periodic checkpoint as a completed retry.
             "--no-incomplete",
             "--show-identical",
             "--no-retention",
@@ -373,6 +522,9 @@ impl Repository<'_> {
 
     fn tagged(&self, tag: &str, run_id: &str) -> Result<Option<Manifest>> {
         let mut records: Vec<Manifest> = self.json(self.list().arg(tag))?;
+        // In 0.23.1 even --no-incomplete can list a partial upload in JSON.
+        // It is safe to redo that work, never to adopt it as the commit.
+        records.retain(|m| m.incomplete.is_empty());
         ensure!(records.len() <= 1, "ambiguous Kopia run {run_id}");
         let record = records.pop();
         if let Some(m) = &record {

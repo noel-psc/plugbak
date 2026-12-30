@@ -36,6 +36,7 @@ pub enum Action {
     },
     Clean {
         confirmation: Option<String>,
+        acknowledged: Option<String>,
     },
 }
 
@@ -108,8 +109,15 @@ impl Request {
                 store.verify_point(&id, true)?;
                 Some(id)
             }
-            Action::Clean { confirmation } => {
-                result.plan = Some(store.clean(confirmation.as_deref(), self.now)?);
+            Action::Clean {
+                confirmation,
+                acknowledged,
+            } => {
+                result.plan = Some(store.clean(
+                    confirmation.as_deref(),
+                    self.now,
+                    acknowledged.as_deref(),
+                )?);
                 if confirmation.is_none() {
                     return Ok(result);
                 }

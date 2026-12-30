@@ -1,12 +1,13 @@
 //! Operations performed as the archive owner, never as the privileged disk manager.
 use crate::{
     Entries, Kind, Manifest, Rule, Snapshot, all_snapshots, catalog, check_name, disk::Target,
-    fault, hash, mkdir, publish, read_json, retention, same_mount, seal, storage, sync_dir,
-    write_json,
+    fault, hash, load_snapshot, mkdir, publish, read_json, retention, same_mount, seal, storage,
+    sync_dir, write_json,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
@@ -43,7 +44,15 @@ pub fn space(base: &Path, required: u64) -> Result<Space> {
             .checked_mul(st.f_frsize)
             .context("filesystem capacity overflow")
     };
-    Space::from_bytes(bytes(st.f_blocks)?, bytes(st.f_bavail)?, required)
+    let available = bytes(st.f_bavail)?;
+    #[cfg(feature = "fault-injection")]
+    if let Ok(sample) = std::env::var("PLUGBAK_TEST_SPACE") {
+        let (total, free) = sample
+            .split_once(',')
+            .context("expected total,free in bytes")?;
+        return Space::from_bytes(total.parse()?, available.min(free.parse()?), required);
+    }
+    Space::from_bytes(bytes(st.f_blocks)?, available, required)
 }
 
 fn directory(root: &Path, path: &Path) -> Result<()> {
@@ -85,7 +94,35 @@ pub fn enroll(root: &Path, target: &Target) -> Result<()> {
 #[derive(Serialize, Deserialize)]
 struct Intent {
     id: String,
-    rules: Vec<Rule>,
+    inode: Option<u64>,
+}
+
+pub fn new_run_id() -> Result<String> {
+    let mut random = [0; 16];
+    openssl::rand::rand_bytes(&mut random)?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    Ok(format!("r{stamp:020}-{}", &hash(&random)[..24]))
+}
+
+fn quarantined(base: &Path) -> Result<bool> {
+    let area = base.join("quarantine");
+    if let Err(e) = area.symlink_metadata() {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            return Ok(false);
+        }
+        return Err(e.into());
+    }
+    directory(base, &area)?;
+    for entry in fs::read_dir(area)? {
+        let path = entry?.path();
+        directory(base, &path)?;
+        if fs::read_dir(path)?.next().transpose()?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub struct Store<'a> {
@@ -106,8 +143,6 @@ impl Store<'_> {
     }
 
     fn source_entries(&self, base: &Path, register: bool) -> Result<Entries> {
-        use std::os::unix::fs::MetadataExt;
-        crate::validate_rules(self.rules)?;
         ensure!(
             self.source.is_absolute() && self.source.canonicalize()? == self.source,
             "source must be a real absolute directory"
@@ -154,7 +189,14 @@ impl Store<'_> {
     pub fn run(&self, requested: &str, acknowledged: Option<&str>, now: u64) -> Result<String> {
         check_name(requested)?;
         let base = self.checked_base()?;
+        if let Some(owner) = retention::pending_job(&base)? {
+            ensure!(
+                owner == self.job,
+                "unfinished retirement: run {owner} first"
+            );
+        }
         let entries = self.source_entries(&base, true)?;
+        retention::recover(&base, self.job)?;
         let work = base.join("work").join(self.job);
         let published = base.join("snapshots").join(self.job);
         mkdir(&base, &work)?;
@@ -168,15 +210,51 @@ impl Store<'_> {
             if acknowledged != Some(&intent.id) {
                 let prior = published.join(&intent.id);
                 if prior.try_exists()? {
-                    self.verify_point(&intent.id, false)?;
+                    if let Err(error) = self.verify_point(&intent.id, false) {
+                        // Do not move arbitrary historical directories or interpret a
+                        // transient read/lease failure as evidence of damaged data.
+                        let io_failure = error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                            !matches!(
+                                e.kind(),
+                                std::io::ErrorKind::NotFound
+                                    | std::io::ErrorKind::InvalidData
+                                    | std::io::ErrorKind::UnexpectedEof
+                            )
+                        });
+                        let lookup_failure = error
+                            .downcast_ref::<rustix::io::Errno>()
+                            .is_some_and(|e| *e != rustix::io::Errno::NOENT);
+                        if intent.id != requested || io_failure || lookup_failure {
+                            return Err(error);
+                        }
+                        self.checked_base()?;
+                        directory(&base, &prior)?;
+                        ensure!(
+                            intent.inode == Some(prior.symlink_metadata()?.ino()),
+                            "unrecognized publication; refusing quarantine"
+                        );
+                        let quarantine = base.join("quarantine").join(self.job);
+                        mkdir(&base, &quarantine)?;
+                        publish(&prior, &quarantine.join(&intent.id))?;
+                        return Err(
+                            error.context(format!("quarantined damaged publication {}", intent.id))
+                        );
+                    }
                     sync_dir(&published)?;
                     return Ok(intent.id);
                 }
-                ensure!(
-                    intent.rules == self.rules,
-                    "previous transaction has different rules"
-                );
-                id = intent.id;
+                if base
+                    .join("quarantine")
+                    .join(self.job)
+                    .join(&intent.id)
+                    .try_exists()?
+                {
+                    if requested == intent.id {
+                        id = new_run_id()?;
+                    }
+                } else {
+                    id = intent.id;
+                }
             }
         }
         ensure!(
@@ -184,7 +262,6 @@ impl Store<'_> {
             "refusing to replace an existing point"
         );
         self.checked_base()?;
-        retention::recover(&base, self.job)?;
         let stage = work.join(&id);
         if stage.try_exists()? {
             // Only the named temporary directory of this unfinished transfer is disposable.
@@ -194,16 +271,20 @@ impl Store<'_> {
                 "foreign staging directory"
             );
             directory(&base, &stage)?;
+            ensure!(
+                unfinished.inode == Some(stage.symlink_metadata()?.ino()),
+                "unrecognized staging directory"
+            );
             remove_staging(&base, &stage)?;
         }
         write_json(
             &intent_path,
             &Intent {
                 id: id.clone(),
-                rules: self.rules.to_vec(),
+                inode: None,
             },
         )?;
-        if space(&base, 0)?.needs_cleanup() {
+        if space(&base, 0)?.needs_cleanup() && !quarantined(&base)? {
             self.checked_base()?;
             retention::automatic(&base, self.job, now)?;
         }
@@ -215,7 +296,25 @@ impl Store<'_> {
             "insufficient space for {required} estimated bytes plus 5% reserve"
         );
         self.checked_base()?;
-        fs::create_dir(&stage)?;
+        // Prepare in a private, unique directory. Only after durable binding
+        // may retries treat a particular staging inode as disposable.
+        let temp = tempfile::Builder::new().prefix("init-").tempdir_in(&work)?;
+        write_json(
+            &intent_path,
+            &Intent {
+                id: id.clone(),
+                inode: Some(temp.path().symlink_metadata()?.ino()),
+            },
+        )?;
+        rustix::fs::renameat_with(
+            rustix::fs::CWD,
+            temp.path(),
+            rustix::fs::CWD,
+            &stage,
+            rustix::fs::RenameFlags::NOREPLACE,
+        )?;
+        let _ = temp.keep(); // The inode now lives at `stage`, not the temporary path.
+        sync_dir(&work)?;
         let data = stage.join("data");
         fs::create_dir(&data)?;
         storage::transfer(self.source, &data, &entries, &history)?;
@@ -249,13 +348,26 @@ impl Store<'_> {
 
     fn point(&self, id: &str) -> Result<Snapshot> {
         check_name(id)?;
-        let mut points = self.points()?.into_iter().filter(|p| p.manifest.id == id);
-        let point = points.next().context("unknown restore point")?;
-        ensure!(
-            points.next().is_none(),
-            "retirement in progress; finish recovery before restoring"
-        );
-        Ok(point)
+        // An unrelated broken seal blocks retirement, not recovery of a known ID.
+        let base = self.checked_base()?;
+        let mut selected = None;
+        for (folder, preserved) in [("snapshots", false), ("preserved", true)] {
+            let path = base.join(folder).join(self.job).join(id);
+            if !path.try_exists()? {
+                continue;
+            }
+            ensure!(
+                selected.is_none(),
+                "ambiguous recovery point; finish retirement first"
+            );
+            let snapshot = load_snapshot(&base, &path, preserved)?;
+            ensure!(
+                snapshot.manifest.id == id && snapshot.manifest.job == self.job,
+                "misplaced restore point"
+            );
+            selected = Some(snapshot);
+        }
+        selected.context("unknown restore point")
     }
 
     pub fn restore(&self, id: &str, relative: &Path, destination: &Path) -> Result<()> {
@@ -299,9 +411,31 @@ impl Store<'_> {
         Ok(())
     }
 
-    pub fn clean(&self, confirmation: Option<&str>, now: u64) -> Result<serde_json::Value> {
+    pub fn clean(
+        &self,
+        confirmation: Option<&str>,
+        now: u64,
+        acknowledged: Option<&str>,
+    ) -> Result<serde_json::Value> {
         let base = self.checked_base()?;
+        ensure!(
+            !quarantined(&base)?,
+            "quarantined versions need review before retirement"
+        );
         let entries = self.source_entries(&base, false)?;
+        let intent_path = base.join("work").join(self.job).join("intent.json");
+        let mut blocked = false;
+        if intent_path.try_exists()? {
+            same_mount(&base, &intent_path)?;
+            let intent: Intent = read_json(&intent_path)?;
+            check_name(&intent.id)?;
+            blocked = acknowledged != Some(&intent.id)
+                && base
+                    .join("snapshots")
+                    .join(self.job)
+                    .join(&intent.id)
+                    .try_exists()?;
+        }
         let plan = retention::preview(&base, self.job, now)?;
         let token = hash(&serde_json::to_vec(&(
             self.target.id(),
@@ -311,6 +445,15 @@ impl Store<'_> {
             &plan.token,
         ))?);
         let mut report = serde_json::to_value(&plan)?;
+        if blocked {
+            ensure!(
+                confirmation.is_none(),
+                "retry the published backup before cleanup"
+            );
+            report["token"] = serde_json::Value::Null;
+            report["blocked"] = "verify the published backup with run before cleanup".into();
+            return Ok(report);
+        }
         report["token"] = token.clone().into();
         if let Some(confirm) = confirmation {
             ensure!(
@@ -325,6 +468,14 @@ impl Store<'_> {
 }
 
 fn remove_staging(base: &Path, path: &Path) -> Result<()> {
+    let dir = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)?;
+    let mode = dir.metadata()?.mode();
+    if mode & 0o200 == 0 {
+        dir.set_permissions(fs::Permissions::from_mode((mode & 0o7777) | 0o200))?;
+    }
     for entry in fs::read_dir(path)? {
         let entry = entry?;
         let next = entry.path();

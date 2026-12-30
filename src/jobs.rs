@@ -5,7 +5,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use plugbak::{
-    archive::space,
+    archive::{new_run_id, space},
     disk::{Target, Volume},
     fault,
 };
@@ -66,6 +66,11 @@ pub fn enroll(cfg: &Config, key: &str, now: u64) -> Result<Value> {
     ensure!(!jobs.is_empty(), "target has no jobs");
     target
         .mounted(true, |vol| {
+            for (_, job) in &jobs {
+                if let Some(k) = job.kopia() {
+                    k.enroll(vol)?;
+                }
+            }
             if let Some((name, _)) = jobs.iter().find(|(_, j)| matches!(j, Job::Archive { .. })) {
                 worker::perform(cfg, vol, name, now, Action::Enroll)?;
             }
@@ -128,7 +133,7 @@ impl<'a> Task<'a> {
                     "restore outside the backup target"
                 );
                 if let Some(k) = self.job.kopia() {
-                    k.restore(vol.root(), id, relative, &output)?;
+                    k.restore(vol, id, relative, &output)?;
                 } else {
                     worker::perform(
                         self.cfg,
@@ -160,10 +165,6 @@ impl<'a> Task<'a> {
             Some(state::lock(&self.path)?)
         };
         let mut s = Status::read(&self.path)?;
-        ensure!(
-            s.pending.is_none(),
-            "retry the unfinished backup before cleanup"
-        );
         self.target
             .mounted(false, |vol| {
                 if !preview {
@@ -174,7 +175,10 @@ impl<'a> Task<'a> {
                     vol,
                     self.name,
                     self.now,
-                    Action::Clean { confirmation },
+                    Action::Clean {
+                        confirmation,
+                        acknowledged: s.last_success.as_ref().map(|p| p.id.clone()),
+                    },
                 )?;
                 if !preview {
                     sync(vol)?;
@@ -188,16 +192,7 @@ impl<'a> Task<'a> {
 
     fn backup(&self, vol: &Volume, s: &mut Status) -> Result<()> {
         if s.pending.is_none() {
-            let mut random = [0; 16];
-            openssl::rand::rand_bytes(&mut random)?;
-            let request = format!(
-                "r{:020}-{}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)?
-                    .as_nanos(),
-                &plugbak::hash(&random)[..24]
-            );
-            s.pending = Some(request);
+            s.pending = Some(new_run_id()?);
             s.save(&self.path)?;
         }
         let id = s.pending.clone().context("missing transaction id")?;
@@ -207,10 +202,10 @@ impl<'a> Task<'a> {
                 capacity.available >= 64 * 1024 * 1024 * 1024,
                 "Kopia requires 64 GiB available"
             );
-            let id = k.backup(vol.root(), &id)?;
+            let committed = k.backup(vol, &id)?;
             Point {
-                id,
-                created: self.now,
+                id: committed.id,
+                created: committed.created,
                 preserved: false,
             }
         } else {
@@ -245,10 +240,7 @@ impl<'a> Task<'a> {
         let id = s.last_success.as_ref().map(|p| p.id.clone());
         if let Some(k) = self.job.kopia() {
             fault("drill")?;
-            k.drill(
-                vol.root(),
-                id.as_deref().context("no recorded Kopia snapshot")?,
-            )?;
+            k.drill(vol, id.as_deref().context("no recorded Kopia snapshot")?)?;
         } else {
             let out = worker::perform(self.cfg, vol, self.name, self.now, Action::Verify { id })?;
             sync(vol)?;
@@ -264,6 +256,27 @@ impl<'a> Task<'a> {
 
     pub fn execute(&self, mode: Mode) -> Result<Value> {
         let _lease = state::lock(&self.path)?;
+        let result = self.execute_locked(mode);
+        if result.is_err() {
+            // The primary record itself may be unreadable. Keep alert throttling
+            // independent so a corrupt record is never replaced with defaults.
+            let notice = self.path.with_extension("failure");
+            let notified = plugbak::read_json::<u64>(&notice).ok();
+            if notified.is_none_or(|last| !state::same_day(last, self.now)) {
+                notify(
+                    self.cfg,
+                    &format!("{}: job failed; check the journal", self.name),
+                    true,
+                );
+                if let Err(error) = plugbak::write_json(&notice, &self.now) {
+                    eprintln!("could not record failure notification: {error:#}");
+                }
+            }
+        }
+        result
+    }
+
+    fn execute_locked(&self, mode: Mode) -> Result<Value> {
         let mut s = Status::read(&self.path)?;
         let now = self.now;
         let physical = matches!(self.target, Target::Btrfs { .. });
@@ -343,17 +356,9 @@ impl<'a> Task<'a> {
             Err(error) => {
                 s.attempt = Attempt::Failed;
                 s.attempted_at = Some(now);
-                if s.failure_notified
-                    .is_none_or(|last| !state::same_day(last, now))
-                {
-                    notify(
-                        self.cfg,
-                        &format!("{}: job failed; check the journal", self.name),
-                        true,
-                    );
-                    s.failure_notified = Some(now);
+                if let Err(save_error) = s.save(&self.path) {
+                    eprintln!("could not save job failure: {save_error:#}");
                 }
-                s.save(&self.path)?;
                 return Err(error);
             }
         }

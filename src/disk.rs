@@ -116,7 +116,7 @@ impl Target {
         check_marker(&dir, self.id())
     }
 
-    fn check_pin(&self, dir: &File) -> Result<()> {
+    fn check_pin(&self, dir: &File) -> Result<Option<PathBuf>> {
         let pin = identity(dir)?;
         let current = identity(&open_dir(self.path())?)?;
         ensure!(
@@ -126,10 +126,10 @@ impl Target {
                 && pin.stx_dev_minor == current.stx_dev_minor,
             "target directory or mount was replaced"
         );
-        if let Self::Btrfs { uuid, .. } = self {
-            verify_btrfs(dir, &pin, uuid)?;
+        match self {
+            Self::Btrfs { uuid, .. } => verify_btrfs(dir, &pin, uuid).map(Some),
+            Self::Directory { .. } => Ok(None),
         }
-        Ok(())
     }
 
     fn with_volume<T>(
@@ -188,21 +188,27 @@ impl Volume<'_> {
     /// itself holds the lease too, so spawning it later cannot expose a reused fd.
     pub fn inherit(&self, command: &mut Command) -> Result<()> {
         self.check()?;
+        self.pass_lease(command);
+        Ok(())
+    }
+
+    fn pass_lease(&self, command: &mut Command) {
         self.delegated.set(true);
         let dir = Arc::clone(&self.dir);
         // SAFETY: after fork we use only fcntl and errno, both async-signal-safe.
         unsafe {
             command.pre_exec(move || syscall(libc::fcntl(dir.as_raw_fd(), libc::F_SETFD, 0)));
         }
-        Ok(())
     }
 
     pub fn health(&self, scrub: bool) -> Result<()> {
-        self.check()?;
-        let Target::Btrfs { uuid, .. } = self.target else {
+        self.probe_health(scrub, || self.checked_device())
+    }
+
+    fn probe_health(&self, scrub: bool, check: impl Fn() -> Result<Option<PathBuf>>) -> Result<()> {
+        let Some(device) = check()? else {
             return Ok(());
         };
-        let device = device_for(uuid)?.context("Btrfs device disappeared before health check")?;
         let disk = whole_disk(&device)?;
         let output = system_tool("smartctl")
             .args(["--json=o", "-i", "-H"])
@@ -214,18 +220,30 @@ impl Volume<'_> {
             .code()
             .context("SMART health unknown (smartctl interrupted)")?;
         check_smart(status, &output.stdout)?;
-        let stats = || self.btrfs(&["device", "stats", "--check"], check_device_stats);
+        let recheck = || -> Result<()> {
+            ensure!(
+                check()?.as_ref() == Some(&device),
+                "Btrfs device changed during health check"
+            );
+            Ok(())
+        };
+        let stats = || {
+            recheck()?;
+            self.btrfs(&["device", "stats", "--check"], check_device_stats)?;
+            recheck()
+        };
         stats()?;
         if scrub {
             self.btrfs(&["scrub", "start", "-B", "-r", "-R", "-d"], check_scrub)?;
             stats()?;
         }
-        self.check()
+        Ok(())
     }
 
     fn btrfs(&self, args: &[&str], verify: fn(&str) -> Result<()>) -> Result<()> {
         let mut command = system_tool("btrfs");
-        self.inherit(&mut command)?;
+        // probe_health has checked the pin and, except on first enrollment, the marker.
+        self.pass_lease(&mut command);
         let output = command
             .args(args)
             .arg(&self.root)
@@ -243,10 +261,13 @@ impl Volume<'_> {
     fn enroll(&self) -> Result<()> {
         let destination = self.root.join(MARKER);
         match fs::symlink_metadata(&destination) {
-            Ok(_) => return Ok(()), // check() verifies existing markers without modifying them
+            Ok(_) => return self.health(false),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
+        // Only a new marker can use the pin alone. Even creating the temporary
+        // file must wait for SMART and device stats on the verified mount.
+        self.probe_health(false, || self.target.check_pin(&self.dir))?;
         let mut marker = tempfile::NamedTempFile::new_in(&self.root)?;
         writeln!(marker, "{}", self.target.id())?;
         marker
@@ -259,8 +280,13 @@ impl Volume<'_> {
     }
 
     pub fn check(&self) -> Result<()> {
-        self.target.check_pin(&self.dir)?;
-        check_marker(&self.dir, self.target.id())
+        self.checked_device().map(|_| ())
+    }
+
+    fn checked_device(&self) -> Result<Option<PathBuf>> {
+        let device = self.target.check_pin(&self.dir)?;
+        check_marker(&self.dir, self.target.id())?;
+        Ok(device)
     }
 }
 
@@ -343,7 +369,7 @@ fn syscall(result: libc::c_int) -> io::Result<()> {
     }
 }
 
-fn verify_btrfs(dir: &File, info: &Statx, uuid: &str) -> Result<()> {
+fn verify_btrfs(dir: &File, info: &Statx, uuid: &str) -> Result<PathBuf> {
     ensure!(
         mount_root(info)? && info.stx_ino == 256,
         "target is not a Btrfs root mount"
@@ -382,7 +408,7 @@ fn verify_btrfs(dir: &File, info: &Statx, uuid: &str) -> Result<()> {
             && block_number(&device)? == fs::read_to_string(actual.join("dev"))?.trim(),
         "mounted Btrfs device differs from the configured physical device"
     );
-    Ok(())
+    Ok(device)
 }
 
 fn block_number(path: &Path) -> Result<String> {

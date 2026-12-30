@@ -22,7 +22,7 @@ mkdir -p "$root"/{bin,dev,etc,proc,sys,lab,tmp,usr/bin,volume}
 chmod 1777 "$root/tmp"
 cp "$binary" "$root/usr/bin/plugbak"
 cp -L /bin/bash "$root/bin/bash"
-for program in mount umount setpriv rsync cat mkdir chown sync ln id sed; do
+for program in mount umount setpriv rsync cat mkdir chown sync ln id sed smartctl; do
     cp -L "$(type -P "$program")" "$root/usr/bin/$program"
 done
 ldd "$root/bin/bash" "$root"/usr/bin/* | awk '$2=="=>" && $3~/^\// {print $3} $1~/^\// && $1!~/:$/ {print $1}' | sort -u |
@@ -70,12 +70,22 @@ trap 'echo PLUGBAK_VM_FAILED; exit 1' ERR
 if [[ $mode == renamed ]]; then
     mkdir -p /dev/disk/by-uuid /tmp/source/docs
     ln -s /dev/vda /dev/disk/by-uuid/19f1c410-00ea-423b-87a1-08df48bdf112
-    plugbak --config /etc/physical.toml enroll test
-    [[ ! -e /volume/.plugbak-id ]]
+    # Virtio has no SMART health result. No marker may be written, including
+    # when the supervisor temporarily mounts this disk in a private namespace.
+    reject_enrollment() {
+        local failure
+        if failure=$(plugbak --config /etc/physical.toml enroll test 2>&1); then
+            echo PLUGBAK_VM_FAILED; exit 1
+        fi
+        echo "$failure"
+        [[ $failure == *SMART* && ! -e /volume/.plugbak-id && ! -e /volume/PlugBak ]]
+    }
+    reject_enrollment
     mount -t btrfs /dev/vda /volume
-    [[ $(cat /volume/.plugbak-id) == kvm-physical ]]
-    plugbak --config /etc/physical.toml enroll test
-    [[ $(cat /volume/.plugbak-id) == kvm-physical ]]
+    [[ ! -e /volume/.plugbak-id && ! -e /volume/PlugBak ]]
+    before=$(sed -n '\| /volume |p' /proc/self/mountinfo)
+    reject_enrollment
+    [[ -n $before && $before == "$(sed -n '\| /volume |p' /proc/self/mountinfo)" ]]
     umount /volume
 fi
 mount -t btrfs /dev/vda /lab
@@ -105,6 +115,10 @@ if [[ $mode != recover ]]; then
 fi
 run run media
 run verify media
+before=$(run history media --json)
+run tick media
+[[ $before == "$(run history media --json)" ]]
+[[ ! -e target/PlugBak/retention/media/pending.json && ! -e target/PlugBak/retention/media/purging.json ]]
 run restore media "$(cat first-id)" docs/note /lab/source/restored
 [[ $(cat source/restored) == original ]]
 points=(target/PlugBak/snapshots/media/*)
@@ -121,9 +135,10 @@ GUEST
 chmod 755 "$root/init"
 (cd "$root"; find . -print0 | cpio --null --quiet --create -H newc --owner=0:0) > "$work/initrd"
 boot() {
-    local phase=$1 expected=$2 line
+    local phase=$1 expected=$2 line clock=10:00:00
+    if [[ $phase == recover ]]; then clock=10:05:00; fi
     coproc GUEST { exec qemu-system-x86_64 -nodefaults -no-user-config -display none -no-reboot \
-        -enable-kvm -cpu host -m 512M -nic none -serial stdio \
+        -enable-kvm -cpu host -m 512M -nic none -serial stdio -rtc "base=2026-01-12T$clock" \
         -kernel "$kernel" -initrd "$work/initrd" -append "console=ttyS0 quiet panic=1 plugbak_test=$phase" \
         -drive "if=virtio,format=raw,file=$work/disk"; }
     vm=$GUEST_PID

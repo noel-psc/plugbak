@@ -72,6 +72,8 @@ fn s10_only_a_complete_scan_can_report_an_empty_directory() -> Result<()> {
     ];
     let empty = scan(source, &rules)?;
     assert_eq!(empty.keys().collect::<Vec<_>>(), [Path::new("docs")]);
+    assert!(scan(source, &[]).is_err());
+    assert!(scan(source, &[rule("docs", Policy::Exclude)]).is_err());
     let _listener = UnixListener::bind(source.join("docs/socket"))?;
     assert!(scan(source, &rules).is_err());
     fs::remove_file(source.join("docs/socket"))?;
@@ -196,6 +198,62 @@ fn s02_transfer_rejects_a_swapped_parent_and_an_occupied_stage() -> Result<()> {
     symlink(&docs, data.path().join("docs"))?;
     assert!(transfer(source, data.path(), &entries, &[]).is_err());
     assert_eq!(fs::read(docs.join("report"))?, b"known");
+    Ok(())
+}
+
+#[cfg(feature = "fault-injection")]
+#[test]
+fn s14_without_reflinks_all_copies_must_fit_before_the_first_write() -> Result<()> {
+    // 160 KiB free on a 1280 KiB volume leaves 96 KiB above the 5% reserve.
+    if std::env::var_os("PLUGBAK_STORAGE_TEST").is_none() {
+        let child = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env("PLUGBAK_STORAGE_TEST", "1")
+            .env("PLUGBAK_TEST_SPACE", "1310720,163840")
+            .env("PLUGBAK_FAULT", "clone-unsupported")
+            .output()?;
+        assert!(
+            child.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+        return Ok(());
+    }
+
+    let source = tempdir()?;
+    let data = tempdir()?;
+    let docs = source.path().join("docs");
+    fs::create_dir(&docs)?;
+    let rules = [rule("docs", Policy::Archive)];
+    let bytes = vec![37; 64 * 1024];
+    for name in ["a", "b"] {
+        fs::write(docs.join(name), &bytes)?;
+    }
+    let entries = scan(source.path(), &rules)?;
+    let error = transfer(source.path(), data.path(), &entries, &[]).unwrap_err();
+    assert!(
+        error.to_string().contains("insufficient space"),
+        "{error:#}"
+    );
+    for name in ["a", "b"] {
+        assert!(!data.path().join("docs").join(name).try_exists()?);
+        assert_eq!(fs::read(docs.join(name))?, bytes);
+    }
+
+    // Both independent copies now fit with their metadata.
+    let retry = tempdir()?;
+    for name in ["a", "b"] {
+        fs::write(docs.join(name), &bytes[..32 * 1024])?;
+    }
+    let entries = scan(source.path(), &rules)?;
+    transfer(source.path(), retry.path(), &entries, &[])?;
+    for name in ["a", "b"] {
+        assert_eq!(
+            fs::read(retry.path().join("docs").join(name))?,
+            &bytes[..32 * 1024]
+        );
+    }
     Ok(())
 }
 

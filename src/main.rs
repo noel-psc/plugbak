@@ -32,6 +32,8 @@ enum Cmd {
     Status { job: Option<String> },
     /// List last indexed restore points, without mounting a target.
     History { job: String },
+    /// Validate the TOML and all task references without touching any disk target.
+    CheckConfig,
     /// Register a connected target, without replacing conflicting markers.
     Enroll { target: String },
     /// Back up now, or reconcile a previous interrupted attempt.
@@ -127,6 +129,7 @@ fn main() -> Result<()> {
                 .collect::<Result<_>>()?,
         ),
         Cmd::History { job } => task(&job)?.query()?["history"].take(),
+        Cmd::CheckConfig => serde_json::json!({"targets":cfg.targets.len(),"jobs":cfg.jobs.len()}),
         Cmd::Enroll { target } => jobs::enroll(&cfg, &target, now)?,
         Cmd::Tick { job } => task(&job)?.execute(Mode::Tick)?,
         Cmd::Run { job } => task(&job)?.execute(Mode::Run)?,

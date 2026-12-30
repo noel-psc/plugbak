@@ -272,6 +272,131 @@ fn cleanup_rejects_stale_approval_and_broken_cross_job_evidence() -> Result<()> 
     Ok(())
 }
 
+#[cfg(feature = "fault-injection")]
+#[test]
+fn s05_interrupted_retirement_blocks_other_jobs_until_the_owner_recovers() -> Result<()> {
+    const TOKEN: &str = "PLUGBAK_RETIREMENT_TEST_TOKEN";
+    if let Ok(token) = std::env::var(TOKEN) {
+        return retention::apply(&std::env::current_dir()?, JOB, DAY, &token);
+    }
+
+    for stage in ["preserved", "retired"] {
+        let repo = tempfile::tempdir()?;
+        let base = repo.path();
+        for id in ["a", "b"] {
+            capture(
+                base,
+                JOB,
+                id,
+                DAY,
+                vec![
+                    rule("docs", Policy::Archive),
+                    rule("tmp", Policy::Snapshot { days: 0 }),
+                ],
+                &[("docs/file", id), ("tmp/cache", "shared")],
+            )?;
+            capture(
+                base,
+                "other",
+                id,
+                DAY,
+                vec![rule("tmp", Policy::Snapshot { days: 0 })],
+                &[("tmp/cache", "shared")],
+            )?;
+        }
+        let plan = retention::preview(base, JOB, DAY)?;
+        let other = retention::preview(base, "other", DAY)?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(TOKEN, plan.token)
+            .env("PLUGBAK_FAULT", format!("exit:{stage}"))
+            .current_dir(base)
+            .status()?;
+        assert_eq!(status.code(), Some(86), "interruption at {stage}");
+
+        assert_eq!(retention::pending_job(base)?.as_deref(), Some(JOB));
+        if stage == "preserved" {
+            let records = base.join("retention/media");
+            let conflict = records.join("purging.json");
+            fs::copy(records.join("pending.json"), &conflict)?;
+            assert!(retention::pending_job(base).is_err());
+            assert!(retention::recover(base, JOB).is_err());
+            fs::remove_file(conflict)?;
+        }
+        for error in [
+            retention::recover(base, "other").unwrap_err(),
+            retention::preview(base, "other", DAY).unwrap_err(),
+            retention::apply(base, "other", DAY, &other.token).unwrap_err(),
+            retention::automatic(base, "other", DAY).unwrap_err(),
+        ] {
+            assert!(error.to_string().contains(JOB), "{error:#}");
+        }
+        assert_eq!(
+            fs::read(base.join("snapshots/other/a/data/tmp/cache"))?,
+            b"shared"
+        );
+
+        // An out-of-band change to another job still invalidates the journal.
+        let latest = base.join("snapshots/other/b");
+        let displaced = base.join("displaced");
+        fs::rename(&latest, &displaced)?;
+        assert!(retention::recover(base, JOB).is_err());
+        assert_eq!(retention::pending_job(base)?.as_deref(), Some(JOB));
+        fs::rename(displaced, latest)?;
+
+        retention::recover(base, JOB)?;
+        retention::recover(base, JOB)?;
+        assert_eq!(retention::pending_job(base)?, None);
+        assert_eq!(
+            fs::read(base.join("preserved/media/a/data/docs/file"))?,
+            b"a"
+        );
+        assert!(!base.join("snapshots/media/a").try_exists()?);
+        let next = retention::preview(base, "other", DAY)?;
+        retention::apply(base, "other", DAY, &next.token)?;
+        assert!(!base.join("snapshots/other/a").try_exists()?);
+        assert_eq!(
+            fs::read(base.join("snapshots/other/b/data/tmp/cache"))?,
+            b"shared"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn s05_unpublished_work_is_inert_but_unknown_retirement_entries_block_other_jobs() -> Result<()> {
+    let repo = tempfile::tempdir()?;
+    let base = repo.path();
+    let records = base.join("retention/media");
+    let work = records.join("txn-unpublished");
+    fs::create_dir_all(&work)?;
+    fs::write(work.join("pending.json"), b"partial")?;
+    assert_eq!(retention::pending_job(base)?, None);
+    retention::preview(base, "other", DAY)?;
+
+    let journal = records.join("pending.json");
+    fs::write(&journal, b"{}")?;
+    assert!(retention::pending_job(base).is_err());
+    assert!(retention::preview(base, "other", DAY).is_err());
+    assert!(retention::recover(base, "other").is_err());
+    let unknown = records.join("unrecognized");
+    fs::rename(journal, &unknown)?;
+    assert!(retention::pending_job(base).is_err());
+    fs::remove_file(unknown)?;
+
+    let outside = tempfile::tempdir()?;
+    std::os::unix::fs::symlink(outside.path(), records.join("txn-linked"))?;
+    assert!(retention::pending_job(base).is_err());
+    assert!(retention::preview(base, "other", DAY).is_err());
+    assert_eq!(fs::read(work.join("pending.json"))?, b"partial");
+    assert!(fs::read_dir(outside.path())?.next().is_none());
+    Ok(())
+}
+
 #[test]
 fn unrelated_preservation_and_untrusted_recovery_records_are_left_alone() -> Result<()> {
     let repo = tempfile::tempdir()?;

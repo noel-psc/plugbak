@@ -17,6 +17,7 @@ for path in /usr/local/bin/plugbak /etc/plugbak.toml "$units/plugbak@.service" "
     fi
 done
 [[ -x $bin && -f $bin && -r $config && -f $config ]]
+"$bin" --config "$config" check-config >/dev/null
 for cmd in findmnt mount umount rsync smartctl btrfs lsblk setpriv; do
     command -v "$cmd" >/dev/null
 done

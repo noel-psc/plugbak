@@ -6,7 +6,7 @@ use rustix::fs::{
     AtFlags, CWD, Mode, OFlags, RenameFlags, ResolveFlags, ioctl_ficlone, mkdirat, open, openat2,
     readlinkat, renameat_with, unlinkat,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
 use std::os::fd::AsRawFd;
@@ -107,16 +107,8 @@ fn children(root: &File, path: &Path) -> Result<fs::ReadDir> {
 }
 
 pub fn scan(source: &Path, rules: &[Rule]) -> Result<Entries> {
+    crate::validate_rules(rules)?;
     let root = directory(source)?;
-    let mut declared = HashSet::new();
-    for rule in rules {
-        check_relative(&rule.path)?;
-        ensure!(
-            declared.insert(&rule.path),
-            "duplicate source rule: {}",
-            rule.path.display()
-        );
-    }
     let mut entries = Entries::new();
     let mut pending = Vec::new();
     // Start at each declared directory, even under an excluded parent. Avoid
@@ -276,6 +268,33 @@ fn regular(root: &File, path: &Path) -> Result<File> {
     Ok(file)
 }
 
+fn reflink(destination: &File, source: &File) -> Result<bool> {
+    if crate::fault("clone-unsupported").is_err() {
+        return Ok(false);
+    }
+    match ioctl_ficlone(destination, source) {
+        Ok(()) => Ok(true),
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                libc::EOPNOTSUPP | libc::ENOTTY | libc::EXDEV | libc::EINVAL | libc::ENOSYS
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn supports_reflink(data: &File) -> Result<bool> {
+    // Probe the pinned stage before copying a group's first file. A sparse
+    // non-empty range exercises FICLONE without writing any source payload.
+    let dir = fd_path(data);
+    let source = tempfile::tempfile_in(&dir)?;
+    source.set_len(4096)?;
+    reflink(&tempfile::tempfile_in(dir)?, &source)
+}
+
 fn clone_equal(
     source: &File,
     data: &File,
@@ -289,19 +308,11 @@ fn clone_equal(
         return Ok(false);
     }
     let file = beneath(data, path, OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY)?;
-    match ioctl_ficlone(&file, previous) {
-        Ok(()) => Ok(true),
-        Err(e)
-            if matches!(
-                e.raw_os_error(),
-                libc::EOPNOTSUPP | libc::ENOTTY | libc::EXDEV | libc::EINVAL | libc::ENOSYS
-            ) =>
-        {
-            unlinkat(data, path, AtFlags::empty())?;
-            Ok(false)
-        }
-        Err(e) => Err(e.into()),
+    let cloned = reflink(&file, &previous)?;
+    if !cloned {
+        unlinkat(data, path, AtFlags::empty())?;
     }
+    Ok(cloned)
 }
 
 struct Group<'a> {
@@ -355,9 +366,10 @@ pub fn transfer(source: &Path, data: &Path, entries: &Entries, history: &[Snapsh
             }
         }
     }
+    let clone_repeated = groups.values().any(|g| g.repeated) && supports_reflink(&data)?;
     // Keep parents writable until all copies exist. The final rsync applies
     // directory metadata, ACLs and xattrs, including on pre-cloned files.
-    if groups.values().any(|g| g.repeated || g.candidate.is_some()) {
+    if clone_repeated || groups.values().any(|g| g.candidate.is_some()) {
         for (path, entry) in entries {
             if entry.kind == Kind::Directory {
                 mkdirat(&data, path, Mode::RWXU)?;
@@ -379,7 +391,7 @@ pub fn transfer(source: &Path, data: &Path, entries: &Entries, history: &[Snapsh
         let size = size
             .checked_next_multiple_of(4096)
             .context("file too large")?;
-        if group.repeated {
+        if clone_repeated && group.repeated {
             first_batch.push(group.first);
             initial = initial.saturating_add(size);
         } else {
@@ -400,7 +412,9 @@ pub fn transfer(source: &Path, data: &Path, entries: &Entries, history: &[Snapsh
             continue;
         }
         let first = groups[&(entry.size, &entry.digest)].first;
-        if first != path && !clone_equal(&source, &data, path, &data, first)? {
+        // Without reflinks there is only one rsync batch. Charge every path
+        // up front. Even a successful probe cannot guarantee each real clone.
+        if first != path && (!clone_repeated || !clone_equal(&source, &data, path, &data, first)?) {
             let size = entry
                 .size
                 .checked_next_multiple_of(4096)

@@ -40,7 +40,6 @@ pub struct Status {
     pub space_total: Option<u64>,
     pub history: Vec<Point>,
     pub alert_days: u64,
-    pub failure_notified: Option<u64>,
 }
 
 pub fn same_day(a: u64, b: u64) -> bool {

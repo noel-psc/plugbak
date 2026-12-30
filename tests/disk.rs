@@ -26,7 +26,10 @@ fn s01_only_explicit_enrollment_creates_a_marker_and_never_replaces_a_conflict()
     assert!(fs::read_dir(root.path())?.next().is_none());
     target.mounted(true, |volume| volume.check())?;
     assert_eq!(fs::read_to_string(&marker)?, "test-disk\n");
-    assert_eq!(fs::metadata(&marker)?.permissions().mode() & 0o777, 0o644);
+    let enrolled = fs::metadata(&marker)?;
+    assert_eq!(enrolled.permissions().mode() & 0o777, 0o644);
+    target.mounted(true, |volume| volume.health(false))?;
+    assert_eq!(fs::metadata(&marker)?.ino(), enrolled.ino());
     let other = directory(root.path(), "wrong");
     assert!(other.mounted(true, write).is_err());
     assert!(other.mounted(false, write).is_err());
@@ -296,6 +299,7 @@ fn s11_directory_health_checks_identity_without_requesting_device_access() -> Re
         volume.health(true)?;
         fs::remove_file(volume.root().join(".plugbak-id"))?;
         assert!(volume.health(false).is_err());
+        assert!(volume.inherit(&mut Command::new("/bin/sh")).is_err());
         Ok(())
     });
     assert!(result.is_err());
@@ -338,6 +342,15 @@ fn s11_smart_distinguishes_failure_unsupported_and_unknown() -> Result<()> {
         .contains("unsupported")
     );
     assert!(refused(2, br#"{"smartctl":{"exit_status":2,"messages":[{"string":"Smartctl open device: /dev/sdb failed: Permission denied","severity":"error"}]}}"#).contains("unknown"));
+    assert!(refused(2, healthy).contains("unknown"));
+    assert!(refused(0, br#"{"smartctl":{"exit_status":0},"smart_support":{"available":true,"enabled":false},"smart_status":{"passed":true}}"#).contains("unknown"));
+    assert!(
+        refused(
+            0,
+            br#"{"smartctl":{"exit_status":2},"smart_status":{"passed":true}}"#
+        )
+        .contains("unknown")
+    );
     assert!(refused(0, br#"{"smartctl":{"exit_status":0}}"#).contains("unknown"));
     assert!(refused(0, b"").contains("unknown"));
     Ok(())

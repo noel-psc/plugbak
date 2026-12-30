@@ -57,6 +57,7 @@ rules = [{{ path = "docs", mode = "archive" }}, {{ path = "scratch", mode = "sna
     fn command(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_plugbak"));
         cmd.env_remove("PLUGBAK_FAULT")
+            .env_remove("PLUGBAK_TEST_SPACE")
             .arg("--config")
             .arg(&self.config)
             .args(args);
@@ -422,4 +423,283 @@ fn s11_unknown_configuration_cannot_silently_disable_protection() {
         );
     }
     assert!(!lab.disk.join("PlugBak/snapshots").exists());
+}
+
+#[test]
+fn s19_corrupt_neighbor_cannot_block_an_explicit_restore_or_allow_cleanup() {
+    let lab = Lab::new();
+    lab.ok(&["run", "media"]);
+    let first = lab.latest();
+    fs::write(lab.home.join("docs/paper"), b"later").unwrap();
+    lab.ok(&["run", "media"]);
+    let bad = lab.latest();
+    fs::write(lab.point(&bad).join("seal"), b"corrupt").unwrap();
+    let output = lab.home.join("saved");
+    lab.restore(&first, &output);
+    assert_eq!(fs::read(output).unwrap(), b"draft");
+    assert!(
+        !lab.command(&["clean", "media"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(lab.point(&first).exists());
+}
+
+#[cfg(feature = "fault-injection")]
+#[test]
+fn s19_failed_publication_is_isolated_without_erasing_evidence() {
+    let lab = Lab::new();
+    lab.ok(&["run", "media"]);
+    let good = lab.latest();
+    fs::write(lab.home.join("docs/paper"), b"later").unwrap();
+    lab.interrupt(&["run", "media"], "published");
+    let broken = lab.status()["pending"].as_str().unwrap().to_owned();
+    fs::write(lab.point(&broken).join("manifest.json"), b"truncated").unwrap();
+    let retry = lab.command(&["run", "media"]).output().unwrap();
+    assert!(!retry.status.success());
+    assert_eq!(lab.latest(), good);
+    assert!(!lab.point(&broken).exists());
+    let saved = lab.disk.join("PlugBak/quarantine/media").join(&broken);
+    assert_eq!(fs::read(saved.join("manifest.json")).unwrap(), b"truncated");
+    assert_eq!(fs::read(saved.join("data/docs/paper")).unwrap(), b"later");
+    let output = lab.home.join("recovery");
+    lab.restore(&good, &output);
+    assert_eq!(fs::read(output).unwrap(), b"draft");
+    lab.ok(&["run", "media"]);
+    assert_ne!(lab.latest(), broken);
+    assert_ne!(lab.latest(), good);
+    assert!(
+        !lab.command(&["clean", "media"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(saved.exists());
+}
+
+#[cfg(feature = "fault-injection")]
+#[test]
+fn s05_readonly_directories_can_retry_without_changing_original_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let lab = Lab::new();
+    let docs = lab.home.join("docs");
+    fs::set_permissions(&docs, fs::Permissions::from_mode(0o555)).unwrap();
+    lab.interrupt(&["run", "media"], "sealed");
+    lab.ok(&["run", "media"]);
+    for path in [&docs, &lab.point(&lab.latest()).join("data/docs")] {
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o555);
+        assert_eq!(fs::read(path.join("paper")).unwrap(), b"draft");
+    }
+}
+
+#[cfg(feature = "fault-injection")]
+#[test]
+fn s05_s08_second_job_waits_for_interrupted_retirement_in_shared_repository() {
+    let lab = Lab::new();
+    let cfg = fs::read_to_string(&lab.config).unwrap();
+    let other = cfg.split_once("[jobs.media]").unwrap().1;
+    fs::write(&lab.config, format!("{cfg}\n[jobs.other]{other}")).unwrap();
+    lab.ok(&["run", "media"]);
+    let old = lab.latest();
+    fs::write(lab.home.join("docs/paper"), b"final").unwrap();
+    lab.ok(&["run", "media"]);
+    let plan = lab.json(&["clean", "media", "--json"]);
+    lab.interrupt(
+        &[
+            "clean",
+            "media",
+            "--confirm",
+            plan["token"].as_str().unwrap(),
+        ],
+        "preserved",
+    );
+    let blocked = lab.command(&["run", "other"]).output().unwrap();
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("media"));
+    assert!(
+        lab.json(&["history", "other", "--json"])
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    lab.ok(&["run", "media"]);
+    lab.ok(&["run", "other"]);
+    assert_eq!(
+        lab.json(&["history", "other", "--json"])
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let output = lab.home.join("recovered");
+    lab.restore(&old, &output);
+    assert_eq!(fs::read(output).unwrap(), b"draft");
+}
+
+#[test]
+#[cfg(feature = "fault-injection")]
+fn s20_abandoned_transfer_allows_confirmed_cleanup_and_a_new_backup() {
+    let lab = Lab::new();
+    lab.ok(&["run", "media"]);
+    let original = lab.latest();
+    fs::write(lab.home.join("scratch/file"), b"later").unwrap();
+    lab.ok(&["run", "media"]);
+    lab.interrupt(&["run", "media"], "transfer");
+    let plan = lab.json(&["clean", "media", "--json"]);
+    let token = plan["token"].as_str().unwrap();
+    assert!(lab.point(&original).exists());
+    lab.ok(&["clean", "media", "--confirm", token]);
+    assert!(!lab.point(&original).exists());
+    lab.ok(&["run", "media"]);
+    let restored = lab.home.join("protected");
+    lab.restore(&original, &restored);
+    assert_eq!(fs::read(restored).unwrap(), b"draft");
+}
+
+#[test]
+#[cfg(feature = "fault-injection")]
+fn s14_s20_budget_rejection_allows_preview_without_weakening_commit_barrier() {
+    let lab = Lab::new();
+    lab.ok(&["run", "media"]);
+    let first = lab.latest();
+    fs::write(lab.home.join("docs/big"), vec![7; 96 * 1024]).unwrap();
+    let failure = lab
+        .command(&["run", "media"])
+        .env("PLUGBAK_TEST_SPACE", "1000000,120000")
+        .output()
+        .unwrap();
+    assert!(!failure.status.success());
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("insufficient space"));
+    assert_eq!(lab.latest(), first);
+    let preview = lab.json(&["clean", "media", "--json"]);
+    assert!(preview["token"].is_string());
+    lab.interrupt(&["run", "media"], "published");
+    let inspect = lab.json(&["clean", "media", "--json"]);
+    assert!(inspect["token"].is_null());
+    assert!(inspect["blocked"].is_string());
+    assert!(
+        !lab.command(&[
+            "clean",
+            "media",
+            "--confirm",
+            preview["token"].as_str().unwrap()
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success()
+    );
+    lab.ok(&["run", "media"]);
+    assert_ne!(lab.latest(), first);
+}
+
+#[test]
+fn s11_corrupt_status_alerts_once_and_is_not_overwritten() {
+    let lab = Lab::new();
+    let record = lab.state.join("media.test-disk.json");
+    fs::write(&record, b"{invalid-json").unwrap();
+    for first in [true, false] {
+        let result = lab.command(&["tick", "media"]).output().unwrap();
+        assert!(!result.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&result.stderr).contains("job failed; check the journal"),
+            first
+        );
+        assert_eq!(fs::read(&record).unwrap(), b"{invalid-json");
+    }
+}
+
+#[test]
+fn s11_s21_future_backup_reports_clock_failure_without_changing_success() {
+    let lab = Lab::new();
+    lab.ok(&["run", "media"]);
+    let record = lab.state.join("media.test-disk.json");
+    let mut future: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    future["last_success"]["created"] = serde_json::json!(4_102_444_800u64);
+    fs::write(&record, serde_json::to_vec(&future).unwrap()).unwrap();
+    let result = lab.command(&["tick", "media"]).output().unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("job failed; check the journal"));
+    assert_eq!(lab.status()["last_success"], future["last_success"]);
+}
+
+#[test]
+fn configuration_check_rejects_conflicts_without_accessing_offline_media() {
+    let lab = Lab::new();
+    fs::rename(&lab.disk, lab.home.join("detached")).unwrap();
+    fs::rename(&lab.state, lab.home.join("detached-state")).unwrap();
+    let report = lab.json(&["check-config", "--json"]);
+    assert_eq!(report["jobs"], 1);
+    let cfg = fs::read_to_string(&lab.config).unwrap();
+    for invalid in [
+        cfg.replace("\"scratch\"", "\"docs\""),
+        cfg.replace("target = \"usb\"", "target = \"unknown\""),
+    ] {
+        fs::write(&lab.config, invalid).unwrap();
+        assert!(
+            !lab.command(&["check-config"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+    assert!(!lab.disk.exists());
+    assert!(!lab.state.exists());
+}
+
+#[test]
+#[cfg(feature = "fault-injection")]
+fn s13_s14_s20_policy_change_after_low_space_cannot_retroactively_expire_old_data() {
+    let lab = Lab::new();
+    lab.ok(&["run", "media"]);
+    let protected = lab.latest();
+    fs::write(lab.home.join("docs/paper"), b"replaced").unwrap();
+    lab.ok(&["run", "media"]);
+    let original_config = fs::read_to_string(&lab.config).unwrap();
+    fs::write(lab.home.join("docs/new"), vec![1; 96 * 1024]).unwrap();
+    for phase in ["sealed", "transfer"] {
+        let failed = lab
+            .command(&["run", "media"])
+            .env("PLUGBAK_TEST_SPACE", "1000000,120000")
+            .output()
+            .unwrap();
+        assert!(!failed.status.success());
+        let before = lab.json(&["clean", "media", "--json"]);
+        fs::write(
+            &lab.config,
+            original_config.replace("mode = \"archive\"", "mode = \"snapshot\", days = 0"),
+        )
+        .unwrap();
+        let stale = lab
+            .command(&[
+                "clean",
+                "media",
+                "--confirm",
+                before["token"].as_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(!stale.status.success());
+        let renewed = lab.json(&["clean", "media", "--json"]);
+        lab.ok(&[
+            "clean",
+            "media",
+            "--confirm",
+            renewed["token"].as_str().unwrap(),
+        ]);
+        lab.interrupt(&["run", "media"], phase);
+        lab.ok(&["run", "media"]);
+        let latest = lab.latest();
+        lab.ok(&["tick", "media"]);
+        assert_eq!(latest, lab.latest());
+        let dest = lab.home.join(format!("recovered-{phase}"));
+        lab.restore(&protected, &dest);
+        assert_eq!(fs::read(dest).unwrap(), b"draft");
+        fs::write(lab.home.join("docs/new"), vec![2; 96 * 1024]).unwrap();
+        fs::write(&lab.config, &original_config).unwrap();
+    }
 }

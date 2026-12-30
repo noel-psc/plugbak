@@ -6,7 +6,7 @@ Plug in. Back up. Unplug.
 
 **这是开发版，不要拿唯一副本试用。** 先用临时目录跑完一次备份和恢复，再用空白测试盘验收。Rust 版不接管旧脚本或 Python 版的配置、任务和归档格式。不要在旧仓库上试验登记或清理。
 
-[设计与取舍](docs/design.md) · [S01–S18 安全约束与测试入口](docs/safety.md) · [术语表](GLOSSARY.md)
+[设计与取舍](docs/design.md) · [S01–S21 安全约束与测试入口](docs/safety.md) · [术语表](GLOSSARY.md)
 
 ## 不挂盘，先试一次
 
@@ -56,7 +56,9 @@ cmp "$lab/home/docs/note" "$lab/recovered"
 
 - 直接浏览 `PlugBak/snapshots/任务名/恢复点ID/data/`。已经退役、仍受保护的文件在 `PlugBak/preserved/任务名/恢复点ID/data/`。请复制出来编辑，勿直接修改归档。
 - 程序比较内容后尝试在同一目标上使用写时复制。无法安全共享时保留独立文件，不以可写硬链接代替。去重不跨盘。资料归档为明文，清单校验用于发现意外损坏，不能抵御有权同时修改清单和数据的攻击者。
-- `plugbak clean 任务名` 连接目标并预览，不执行删除。检查每个版本的保护原因、引用数和过期逻辑字节数；`estimated_reclaimable_bytes: null` 表示无法准确估算物理释放量。只有明确决定清理时才使用 `plugbak clean 任务名 --confirm 本次令牌`。来源、历史或规则变化会使旧令牌失效。中断后用 `run` 核对并恢复已授权的退役事务。
+- `plugbak clean 任务名` 连接目标并预览，不执行删除。检查每个版本的保护原因、引用数和过期逻辑字节数；`estimated_reclaimable_bytes: null` 表示无法准确估算物理释放量。只有明确决定清理时才使用 `plugbak clean 任务名 --confirm 本次令牌`。来源、历史或规则变化会使旧令牌失效。
+- 传输前因空间不足而失败，仍可预览和确认清理。已发布但未确认的备份会让预览暂不提供令牌，先用 `run` 核对。若同一仓库有未完成的退役事务，先对提示的任务运行 `run`，再恢复其他任务。
+- 单个清单损坏时，可按 ID 恢复其他完整版本。中断后核验失败且能确认归属的发布结果会移至 `PlugBak/quarantine/任务名/恢复点ID/`。保留现场并检查磁盘与其他副本，隔离区非空时禁止自动和手动退役。
 - 自动清理仅在当前可用空间低于 10% 时尝试，目标 15%。预计写入后不足 5% 则停止；无法安全回收时需要人工整理或扩容。保全区不自动二次淘汰，混合策略下部分文件可能保留得更久。
 
 ## 登记移动盘与启用定时任务
@@ -65,9 +67,9 @@ cmp "$lab/home/docs/note" "$lab/recovered"
 
 系统模式需要 systemd、util-linux、btrfs-progs、smartmontools 和 rsync，桌面通知需 `notify-send`。资料归档会以 `archive_user` 身份操作。Kopia 任务需要 Kopia 0.23.1、本地文件系统仓库及至少 64 GiB 可用空间。核实仓库位于指定盘上，策略排除了备份目标、临时目录和不需要的挂载，且包含 `sample`。另存仓库密码。Kopia 自行决定快照保留，不能用 `clean` 管理。
 
-先复制 `config.example.toml` 为 `plugbak.local.toml`，删掉不需要的任务和目标，填写实际值。该文件安装后普通用户可读，不可存放凭据。Kopia 密码仅放在对应任务的 `/etc/plugbak/任务名.env`，键为 `KOPIA_PASSWORD`，权限为 root 所有、0600。不要让两代调度任务同时管理同一目标。
+先复制 `config.example.toml` 为 `plugbak.local.toml`，删掉不需要的任务和目标，填写实际值。用 `plugbak --config plugbak.local.toml check-config` 离线校验配置和任务引用。安装脚本在复制前做同样的校验，不代表设备和凭据可用。该文件安装后普通用户可读，不可存放凭据。Kopia 密码仅放在对应任务的 `/etc/plugbak/任务名.env`，键为 `KOPIA_PASSWORD`，权限为 root 所有、0600。不要让两代调度任务同时管理同一目标。
 
-下面的安装由管理员手动执行。安装脚本拒绝覆盖 `/usr/local/bin/plugbak`、`/etc/plugbak.toml` 和 `/etc/systemd/system/plugbak@.{service,timer}`，不自动挂载、登记或启用任务。登记会在盘上创建 `.plugbak-id` 和资料归档目录，在主机状态目录保存登记记录。
+下面的安装由管理员手动执行。安装脚本拒绝覆盖 `/usr/local/bin/plugbak`、`/etc/plugbak.toml` 和 `/etc/systemd/system/plugbak@.{service,timer}`，不自动挂载、登记或启用任务。物理盘登记先检查健康状态，再创建 `.plugbak-id` 和所需的归档目录。Kopia 的仓库身份另行绑定到主机上的配置文件旁（例如 `repository.config.plugbak-id`），配置目录必须可信、可写且在目标盘外。重复登记不会覆盖冲突的绑定；同一位置换仓库时应先核查来源。
 
 ```bash
 cargo build --release --locked

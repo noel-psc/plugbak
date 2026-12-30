@@ -32,6 +32,13 @@ pub enum Target {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Inspect,
+    Enroll,
+    Write,
+}
+
 impl Target {
     pub fn path(&self) -> &Path {
         match self {
@@ -69,12 +76,31 @@ impl Target {
         Ok(())
     }
 
+    /// A report may borrow an existing mount; it must never attach a device,
+    /// initialize a marker, trigger health checks, or flush the target.
+    pub fn inspect<T>(&self, op: impl FnOnce(&Volume) -> Result<T>) -> Result<T> {
+        self.validate()?;
+        let dir = open_dir(self.path())?;
+        if matches!(self, Self::Btrfs { .. }) {
+            ensure!(
+                mount_root(&identity(&dir)?)?,
+                "target must already be mounted for analysis"
+            );
+        }
+        self.with_volume(dir, Access::Inspect, op)
+    }
+
     pub fn mounted<T>(
         &self,
         enroll: bool,
         op: impl FnOnce(&Volume) -> Result<T>,
     ) -> Result<Option<T>> {
         self.validate()?;
+        let access = if enroll {
+            Access::Enroll
+        } else {
+            Access::Write
+        };
         let dir = open_dir(self.path())?;
         if let Self::Btrfs { uuid, .. } = self {
             if mount_root(&identity(&dir)?)? {
@@ -88,12 +114,12 @@ impl Target {
                     return Ok(None);
                 };
                 return private_mount(&dir, self.path(), &node, uuid, |mounted| {
-                    self.with_volume(mounted, enroll, op)
+                    self.with_volume(mounted, access, op)
                 })
                 .map(Some);
             }
         }
-        self.with_volume(dir, enroll, op).map(Some)
+        self.with_volume(dir, access, op).map(Some)
     }
 
     /// Recheck the supervisor's inherited descriptor in a worker after dropping privileges.
@@ -135,25 +161,29 @@ impl Target {
     fn with_volume<T>(
         &self,
         dir: File,
-        enroll: bool,
+        access: Access,
         op: impl FnOnce(&Volume) -> Result<T>,
     ) -> Result<T> {
         // Lock the directory itself. A path-based lock could be bypassed by a rename or a bind mount.
-        flock(&dir, FlockOperation::NonBlockingLockExclusive)
-            .context("target is busy or cannot be locked")?;
+        let lock = if access == Access::Inspect {
+            FlockOperation::NonBlockingLockShared
+        } else {
+            FlockOperation::NonBlockingLockExclusive
+        };
+        flock(&dir, lock).context("target is busy or cannot be locked")?;
         let volume = Volume {
             target: self,
             root: fd_path(&dir),
             dir: Arc::new(dir),
             delegated: std::cell::Cell::new(false),
         };
-        if enroll {
+        if access == Access::Enroll {
             self.check_pin(&volume.dir)?;
             volume.enroll()?;
         }
         volume.check()?;
         let result = op(&volume);
-        if matches!(self, Self::Btrfs { .. }) {
+        if access != Access::Inspect && matches!(self, Self::Btrfs { .. }) {
             syncfs(&*volume.dir).context("failed to sync Btrfs target")?;
         }
         let value = result?;
@@ -369,17 +399,9 @@ fn syscall(result: libc::c_int) -> io::Result<()> {
     }
 }
 
-fn verify_btrfs(dir: &File, info: &Statx, uuid: &str) -> Result<PathBuf> {
-    ensure!(
-        mount_root(info)? && info.stx_ino == 256,
-        "target is not a Btrfs root mount"
-    );
-    // Linux uapi/linux/btrfs.h, BTRFS_IOC_FS_INFO and BTRFS_IOC_GET_SUBVOL_INFO.
-    // The ioctl number includes the buffer size. Both return native-endian integers.
+pub(crate) fn btrfs_identity(dir: &File) -> Result<(u64, [u8; 16])> {
     let mut fs = [0u8; 1024];
-    let mut subvol = [0u8; 504];
-    // SAFETY: the descriptor is held open and the two initialized, writable buffers
-    // have the exact sizes encoded in the corresponding read ioctl requests.
+    // SAFETY: BTRFS_IOC_FS_INFO fills exactly this size of writable buffer.
     unsafe {
         syscall(libc::ioctl(
             dir.as_raw_fd(),
@@ -387,6 +409,22 @@ fn verify_btrfs(dir: &File, info: &Statx, uuid: &str) -> Result<PathBuf> {
             fs.as_mut_ptr(),
         ))
         .context("cannot identify mounted Btrfs filesystem")?;
+    }
+    Ok((
+        u64::from_ne_bytes(fs[8..16].try_into()?),
+        fs[16..32].try_into()?,
+    ))
+}
+
+fn verify_btrfs(dir: &File, info: &Statx, uuid: &str) -> Result<PathBuf> {
+    ensure!(
+        mount_root(info)? && info.stx_ino == 256,
+        "target is not a Btrfs root mount"
+    );
+    let (members, fsid) = btrfs_identity(dir)?;
+    let mut subvol = [0u8; 504];
+    // SAFETY: BTRFS_IOC_GET_SUBVOL_INFO fills the initialized 504-byte buffer.
+    unsafe {
         syscall(libc::ioctl(
             dir.as_raw_fd(),
             libc::_IOR::<[u8; 504]>(0x94, 60),
@@ -395,9 +433,7 @@ fn verify_btrfs(dir: &File, info: &Statx, uuid: &str) -> Result<PathBuf> {
         .context("cannot identify mounted Btrfs subvolume")?;
     }
     ensure!(
-        fs[8..16] == 1_u64.to_ne_bytes()
-            && matches_uuid(&fs[16..32], uuid)
-            && subvol[..8] == 5_u64.to_ne_bytes(),
+        members == 1 && matches_uuid(&fsid, uuid) && subvol[..8] == 5_u64.to_ne_bytes(),
         "expected the configured single-device Btrfs top-level mount"
     );
     let device = device_for(uuid)?.context("mounted device disappeared")?;

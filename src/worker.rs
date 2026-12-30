@@ -22,6 +22,9 @@ use std::{
 #[derive(Serialize, Deserialize)]
 pub enum Action {
     Enroll,
+    Analyze {
+        by_directory: bool,
+    },
     Backup {
         id: String,
         acknowledged: Option<String>,
@@ -45,6 +48,7 @@ pub struct ResultSet {
     pub point: Option<Point>,
     pub history: Vec<Point>,
     pub plan: Option<Value>,
+    pub analysis: Option<plugbak::analysis::ArchiveSummary>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -76,6 +80,10 @@ impl Request {
         };
         let mut result = ResultSet::default();
         let selected = match self.action {
+            Action::Analyze { by_directory } => {
+                result.analysis = Some(plugbak::analysis::archive(&store, by_directory)?);
+                return Ok(result);
+            }
             Action::Enroll => {
                 archive::enroll(&self.root, &self.target)?;
                 return Ok(result);

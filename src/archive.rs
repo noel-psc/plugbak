@@ -134,7 +134,7 @@ pub struct Store<'a> {
 }
 
 impl Store<'_> {
-    fn checked_base(&self) -> Result<PathBuf> {
+    pub(crate) fn checked_base(&self) -> Result<PathBuf> {
         check_name(self.job)?;
         self.target.check_root(self.root)?;
         let base = self.root.join("PlugBak");

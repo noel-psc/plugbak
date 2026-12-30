@@ -1,5 +1,6 @@
 mod config;
 mod jobs;
+mod report;
 mod state;
 mod worker;
 
@@ -32,6 +33,16 @@ enum Cmd {
     Status { job: Option<String> },
     /// List last indexed restore points, without mounting a target.
     History { job: String },
+    /// Inspect a local directory's filesystem or an already accessible backup target.
+    Analyze {
+        #[arg(required_unless_present = "filesystem", conflicts_with = "filesystem")]
+        job: Option<String>,
+        #[arg(long, value_name = "DIRECTORY")]
+        filesystem: Option<PathBuf>,
+        /// Include logical sizes and top-level directory names from archive manifests.
+        #[arg(long, requires = "job")]
+        by_directory: bool,
+    },
     /// Validate the TOML and all task references without touching any disk target.
     CheckConfig,
     /// Register a connected target, without replacing conflicting markers.
@@ -113,14 +124,29 @@ fn main() -> Result<()> {
     if matches!(command, Cmd::ArchiveWorker) {
         return worker::child();
     }
-    let cfg = Config::load(&cli.config)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .context("system clock before epoch")?
         .as_secs();
+    if let Cmd::Analyze {
+        job,
+        filesystem,
+        by_directory,
+    } = command
+    {
+        return report::show(
+            &cli.config,
+            job.as_deref(),
+            filesystem.as_deref(),
+            by_directory,
+            cli.json,
+            now,
+        );
+    }
+    let cfg = Config::load(&cli.config)?;
     let task = |name| Task::new(&cfg, name, now);
     let result = match command {
-        Cmd::ArchiveWorker => unreachable!(),
+        Cmd::ArchiveWorker | Cmd::Analyze { .. } => unreachable!(),
         Cmd::Status { job: Some(job) } => task(&job)?.query()?,
         Cmd::Status { job: None } => Value::Array(
             cfg.jobs

@@ -80,6 +80,8 @@ if [[ $mode == renamed ]]; then
         echo "$failure"
         [[ $failure == *SMART* && ! -e /volume/.plugbak-id && ! -e /volume/PlugBak ]]
     }
+    if plugbak --config /etc/physical.toml analyze physical >/tmp/report 2>&1; then echo PLUGBAK_VM_FAILED; exit 1; fi
+    [[ $(cat /tmp/report) == *'already be mounted'* ]]
     reject_enrollment
     mount -t btrfs /dev/vda /volume
     [[ ! -e /volume/.plugbak-id && ! -e /volume/PlugBak ]]
@@ -116,6 +118,8 @@ fi
 run run media
 run verify media
 before=$(run history media --json)
+report=$(run analyze media --json)
+[[ $report == *'"capacity_bytes":536870912'* && $report == *'"metadata":{'* && $report == *'"archive":{'* ]]
 run tick media
 [[ $before == "$(run history media --json)" ]]
 [[ ! -e target/PlugBak/retention/media/pending.json && ! -e target/PlugBak/retention/media/purging.json ]]

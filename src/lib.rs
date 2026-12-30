@@ -9,6 +9,7 @@ use std::io::Write;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+pub mod analysis;
 pub mod archive;
 pub mod disk;
 pub mod kopia;

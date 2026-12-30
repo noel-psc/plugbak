@@ -209,6 +209,83 @@ fn s04_retry_after_sync_failure_detects_same_size_payload_damage() {
 }
 
 #[test]
+fn s09_analyze_filesystem_works_without_config_or_mounts() {
+    let temp = tempfile::tempdir().unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_plugbak"))
+        .arg("--config")
+        .arg(temp.path().join("absent.toml"))
+        .args(["analyze", "--filesystem"])
+        .arg(temp.path())
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let filesystem = &report["filesystem"];
+    let capacity = filesystem["capacity_bytes"].as_u64().unwrap();
+    assert!(capacity > 0 && filesystem["available_bytes"].as_u64().unwrap() <= capacity);
+    assert!(report["archive"].is_null());
+    assert!(fs::read_dir(temp.path()).unwrap().next().is_none());
+}
+
+#[test]
+fn s09_s16_analysis_separates_logical_repetition_from_real_free_space() {
+    let lab = Lab::new();
+    fs::copy(lab.home.join("docs/paper"), lab.home.join("docs/duplicate")).unwrap();
+    lab.ok(&["run", "media"]);
+    fs::write(lab.home.join("scratch/file"), b"later").unwrap();
+    lab.ok(&["run", "media"]);
+    let before = lab.status();
+    fs::rename(&lab.home, lab._temp.path().join("offline")).unwrap();
+    let report = lab.json(&["analyze", "media", "--json"]);
+    let archive = &report["archive"];
+    assert_eq!(archive["restore_points"], 2);
+    assert_eq!(archive["current_logical_bytes"], 15);
+    assert_eq!(archive["history_logical_bytes"], 14);
+    assert_eq!(archive["unique_content_bytes"], 14);
+    assert_eq!(archive["repeated_logical_bytes"], 15);
+    assert!(archive["directories"].is_null());
+    assert!(archive["estimated_reclaimable_bytes"].is_null());
+    assert!(!report.to_string().contains("paper"));
+    let expanded = lab.json(&["analyze", "media", "--by-directory", "--json"]);
+    assert_eq!(
+        expanded["archive"]["directories"],
+        serde_json::json!({"docs":20,"scratch":9})
+    );
+    assert_eq!(before, lab.status());
+    fs::rename(&lab.disk, lab._temp.path().join("unplugged")).unwrap();
+    assert!(
+        !lab.command(&["analyze", "media"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(!lab.disk.exists());
+}
+
+#[test]
+fn s11_analysis_does_not_claim_totals_for_an_untrusted_catalog() {
+    let lab = Lab::new();
+    lab.ok(&["run", "media"]);
+    fs::write(lab.point(&lab.latest()).join("seal"), b"bad").unwrap();
+    let out = lab
+        .command(&["analyze", "media", "--json"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        fs::read(lab.point(&lab.latest()).join("seal")).unwrap(),
+        b"bad"
+    );
+}
+
+#[test]
 fn s14_current_free_space_and_projected_balance_are_distinct() {
     use plugbak::archive::Space;
     let enough = Space::from_bytes(1000, 200, 120).unwrap();

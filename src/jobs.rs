@@ -1,5 +1,5 @@
 use crate::{
-    config::{Config, Job},
+    config::{Config, Job, Schedule},
     live::{self, Recorder},
     state::{self, Attempt, Mount, Point, Status},
     worker::{self, Action},
@@ -134,6 +134,7 @@ impl<'a> Task<'a> {
         }
         public["job"] = self.name.into();
         public["target"] = self.job.target().into();
+        public["schedule"] = serde_json::to_value(self.job.schedule())?;
         public["schema"] = 1.into();
         Ok(public)
     }
@@ -304,6 +305,9 @@ impl<'a> Task<'a> {
     }
 
     pub fn execute(&self, mode: Mode) -> Result<Value> {
+        if mode == Mode::Tick && self.job.schedule() == Schedule::Manual {
+            return self.query();
+        }
         let _lease = state::lock(&self.path)?;
         let result = self.execute_locked(mode);
         if result.is_err() {
@@ -330,7 +334,8 @@ impl<'a> Task<'a> {
         let now = self.now;
         let physical = matches!(self.target, Target::Btrfs { .. });
         let automatic = mode == Mode::Tick;
-        if let Some(days) = s.overdue(now) {
+        let schedule = self.job.schedule();
+        if let Some(days) = s.overdue(schedule, now) {
             notify(
                 self.cfg,
                 &format!("{}: {days} days without a successful backup", self.name),
@@ -341,12 +346,7 @@ impl<'a> Task<'a> {
         if let Some(p) = &s.last_success {
             ensure!(now >= p.created, "clock earlier than last backup");
         }
-        let backup = mode == Mode::Run
-            || (automatic
-                && (s.pending.is_some()
-                    || s.last_success
-                        .as_ref()
-                        .is_none_or(|p| !state::same_day(p.created, now))));
+        let backup = mode == Mode::Run || (automatic && s.backup_due(schedule, now));
         let verify = mode == Mode::Verify || (automatic && state::due(s.last_drill, now));
         let scrub = automatic && physical && state::due(s.last_scrub, now);
         if !backup && !verify && !scrub {

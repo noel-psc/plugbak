@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub state_dir: PathBuf,
@@ -14,6 +14,25 @@ pub struct Config {
     pub jobs: BTreeMap<String, Job>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Schedule {
+    #[default]
+    Daily,
+    Weekly,
+    Manual,
+}
+
+impl Schedule {
+    pub fn reminder_after_days(self) -> Option<u64> {
+        match self {
+            Self::Daily => Some(7),
+            Self::Weekly => Some(8),
+            Self::Manual => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "engine", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Job {
@@ -21,12 +40,16 @@ pub enum Job {
         target: String,
         source: PathBuf,
         rules: Vec<Rule>,
+        #[serde(default)]
+        schedule: Schedule,
     },
     Kopia {
         target: String,
         source: PathBuf,
         config: PathBuf,
         sample: PathBuf,
+        #[serde(default)]
+        schedule: Schedule,
     },
 }
 
@@ -36,6 +59,13 @@ impl Job {
             Self::Archive { target, .. } | Self::Kopia { target, .. } => target,
         }
     }
+
+    pub fn schedule(&self) -> Schedule {
+        match self {
+            Self::Archive { schedule, .. } | Self::Kopia { schedule, .. } => *schedule,
+        }
+    }
+
     pub fn kopia(&self) -> Option<Kopia> {
         match self {
             Self::Kopia {
@@ -56,16 +86,25 @@ impl Job {
 impl Config {
     /// Parsing must not touch source or target disks: status also works while offline.
     pub fn load(path: &Path) -> Result<Self> {
-        let cfg: Self = toml::from_str(
-            &std::fs::read_to_string(path).with_context(|| format!("read config {path:?}"))?,
-        )?;
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("read config {path:?}"))?;
+        Self::parse(&text)
+    }
+
+    pub fn parse(text: &str) -> Result<Self> {
+        let cfg: Self = toml::from_str(text)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> Result<()> {
         ensure!(
-            cfg.state_dir.is_absolute() && !cfg.jobs.is_empty(),
+            self.state_dir.is_absolute() && !self.jobs.is_empty(),
             "expected absolute state_dir and at least one job"
         );
         let mut ids = BTreeSet::new();
         let mut paths = BTreeSet::new();
-        for (key, t) in &cfg.targets {
+        for (key, t) in &self.targets {
             check_name(key)?;
             t.validate()?;
             ensure!(
@@ -73,14 +112,14 @@ impl Config {
                 "duplicate target; share one target between jobs instead"
             );
             ensure!(
-                t.path().is_absolute() && !cfg.state_dir.starts_with(t.path()),
+                t.path().is_absolute() && !self.state_dir.starts_with(t.path()),
                 "host state must be outside the target"
             );
         }
-        for (name, job) in &cfg.jobs {
+        for (name, job) in &self.jobs {
             check_name(name)?;
             ensure!(
-                cfg.targets.contains_key(job.target()),
+                self.targets.contains_key(job.target()),
                 "unknown target for {name}"
             );
             match job {
@@ -90,7 +129,7 @@ impl Config {
                     for rule in rules {
                         let scope = source.join(&rule.path);
                         ensure!(
-                            !cfg.state_dir.starts_with(&scope),
+                            !self.state_dir.starts_with(&scope),
                             "host state inside archive source"
                         );
                     }
@@ -109,7 +148,7 @@ impl Config {
                 }
             }
         }
-        Ok(cfg)
+        Ok(())
     }
 
     pub fn job(&self, name: &str) -> Result<(&Job, &Target)> {

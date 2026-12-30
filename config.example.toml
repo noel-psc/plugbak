@@ -11,6 +11,8 @@ id = "personal-media"
 
 [jobs.personal]
 engine = "archive"
+# daily (default) / weekly / manual. Only enabled systemd timers trigger tick.
+schedule = "daily"
 target = "media"
 source = "/home/alice"
 rules = [
@@ -31,6 +33,7 @@ id = "system-snapshots"
 
 [jobs.system]
 engine = "kopia"
+schedule = "daily"
 target = "system"
 source = "/"
 config = "/root/.config/kopia/repository.config"

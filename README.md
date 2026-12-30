@@ -8,6 +8,23 @@ Plug in. Back up. Unplug.
 
 [设计与取舍](docs/design.md) · [S01–S21 安全约束与测试入口](docs/safety.md) · [术语表](GLOSSARY.md)
 
+## 用向导生成配置
+
+在普通用户的交互终端里运行。还没安装时，在项目目录执行：
+
+```bash
+cargo run --locked -- init
+```
+
+安装后直接运行 `plugbak init`。默认在当前目录生成 `plugbak.local.toml`。`plugbak init --config /已有目录/新配置.toml` 可以更换保存位置；`plugbak init --dry-run` 只看预览，不写文件。其他命令仍默认读取 `/etc/plugbak.toml`，本地试用时要显式传 `--config`。
+
+1. 选择资料归档或 Kopia 快照，给任务命名。
+2. 选择已有的本地目录、从设备列表选择 Btrfs 盘，或在未接盘时手动填写文件系统 UUID。只有选择列出设备时才调用 `lsblk`。请核对容量、UUID 和挂载目录；仅列出候选不代表设备健康检查已通过。多个任务可复用同一目标。
+3. 资料归档先填来源根目录，再逐个指定子目录和保留方式。例如根目录填 `~`，然后输入 `Documents`，再为 `Documents/xwechat_files` 单独选择排除。Kopia 任务需要已有的本地仓库，向导只问配置文件路径和演练样本，不读取密码。
+4. 选择频率。可继续添加任务，最后核对所有来源、目标与规则。回车采用建议值，`:b` 返回上一问，`:q` 或 `Ctrl+D` 取消。确认保存时默认不写入，输入 `y` 才发布文件。
+
+配置按 `0600` 保存，不覆盖同名文件或链接。向导不创建备份目录、不挂盘、不登记、不启动任务。后续安装会将不含凭据的配置设为普通用户可读。先用 `plugbak --config plugbak.local.toml check-config` 检查，再按需登记目标。
+
 ## 不挂盘，先试一次
 
 需要 Linux、Rust stable、OpenSSL 开发文件、pkg-config 和 rsync。使用普通用户执行以下 Bash 示例。临时目录所在的文件系统要留有至少 5% 可用空间。`directory` 模式只核对目录和标识，不提供物理设备身份、SMART 或自动挂载保证。
@@ -58,7 +75,8 @@ cmp "$lab/home/docs/note" "$lab/recovered"
 `attempt` 表示最近一次尝试，`active` 表示能否确认记录对应的进程仍在运行。`running` 但 `active=false` 时先查中断原因。`progress` 只在观察到活跃任务时提供。扫描与校验按文件计数，传输按逻辑字节计数，包含在盘内复用的内容，速度不是硬盘的物理写入速率。总量或速率未知时不推算进度或剩余时间。阶段达到 100% 不代表数据已发布或可以拔盘。
 
 - `run` 主动执行，若上次在提交窗口中断，先核对已有结果。本机索引不保证离线盘上的文件此刻仍可读。资料归档的主机索引丢失时，可用 `verify` 从目标盘检查最近完整版本并重建索引。
-- `tick` 供定时器使用：每天备份一次，首次和每隔 30 天做恢复演练，Btrfs 盘另做只读 scrub。错过备份 7 天、14 天分别提醒。当天首次失败尝试通知配置的桌面用户。失败时查 journal；没有桌面会话时不要依赖通知。
+- `tick` 供定时器使用。`schedule = "daily"` 按本地日期每天一次，`"weekly"` 从上次成功的本地日期起隔 7 天执行，不固定星期几。自动计划会重试未完成事务，首次及每隔 30 天做恢复演练，Btrfs 盘另做只读 scrub。每天计划满 7 天、每周计划满 8 天没有成功备份时提醒，满 14 天升级提醒。当天首次失败尝试发送桌面通知。
+- `schedule = "manual"` 时 `tick` 只读状态，不自动重试、演练或巡检；仍可手动 `run`、`verify`。省略 `schedule` 的已有任务保持每天执行。向导为目录试用建议仅手动，为 Btrfs 建议每天；选择自动计划不等于启用了定时器。
 - `verify` 会实际还原样本到独立位置。资料归档还会核对该恢复点的完整清单；Kopia 会比对配置的稳定样本并执行 1% 文件抽样。抽样不证明整机可恢复。
 
 ## 空间分析
@@ -92,7 +110,7 @@ plugbak analyze personal --json
 
 系统模式需要 systemd、util-linux、btrfs-progs、smartmontools 和 rsync，桌面通知需 `notify-send`。资料归档会以 `archive_user` 身份操作。Kopia 任务需要 Kopia 0.23.1、本地文件系统仓库及至少 64 GiB 可用空间。核实仓库位于指定盘上，策略排除了备份目标、临时目录和不需要的挂载，且包含 `sample`。另存仓库密码。Kopia 自行决定快照保留，不能用 `clean` 管理。
 
-先复制 `config.example.toml` 为 `plugbak.local.toml`，删掉不需要的任务和目标，填写实际值。用 `plugbak --config plugbak.local.toml check-config` 离线校验配置和任务引用。安装脚本在复制前做同样的校验，不代表设备和凭据可用。该文件安装后普通用户可读，不可存放凭据。Kopia 密码仅放在对应任务的 `/etc/plugbak/任务名.env`，键为 `KOPIA_PASSWORD`，权限为 root 所有、0600。不要让两代调度任务同时管理同一目标。
+使用向导生成的配置，或复制 `config.example.toml` 为 `plugbak.local.toml` 并填写实际值。安装脚本在复制前做离线校验，不代表设备和凭据可用。Kopia 密码仅放在对应任务的 `/etc/plugbak/任务名.env`，键为 `KOPIA_PASSWORD`，权限为 root 所有、0600。不要让两代调度任务同时管理同一目标。
 
 下面的安装由管理员手动执行。安装脚本拒绝覆盖 `/usr/local/bin/plugbak`、`/etc/plugbak.toml` 和 `/etc/systemd/system/plugbak@.{service,timer}`，不自动挂载、登记或启用任务。物理盘登记先检查健康状态，再创建 `.plugbak-id` 和所需的归档目录。Kopia 的仓库身份另行绑定到主机上的配置文件旁（例如 `repository.config.plugbak-id`），配置目录必须可信、可写且在目标盘外。重复登记不会覆盖冲突的绑定；同一位置换仓库时应先核查来源。
 

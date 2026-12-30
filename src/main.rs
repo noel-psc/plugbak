@@ -1,5 +1,7 @@
 mod config;
+mod devices;
 mod doctor;
+mod init;
 mod jobs;
 mod live;
 mod report;
@@ -18,10 +20,10 @@ use std::{io::IsTerminal, path::PathBuf};
 #[derive(Parser)]
 #[command(version, about = "Verified Linux backups for removable disks")]
 struct Cli {
-    /// TOML with targets and jobs. No repository credentials belong here.
-    #[arg(long, global = true, default_value = "/etc/plugbak.toml")]
-    config: PathBuf,
-    /// Emit machine-readable output with no terminal escape sequences.
+    /// TOML path. Defaults to /etc/plugbak.toml, or ./plugbak.local.toml for init.
+    #[arg(long, global = true, value_name = "FILE")]
+    config: Option<PathBuf>,
+    /// Emit machine-readable output (except the interactive init wizard).
     #[arg(long, global = true)]
     json: bool,
     #[command(subcommand)]
@@ -30,6 +32,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// 交互创建备份配置，不挂盘、不登记、不启动任务。
+    Init {
+        /// 仅预览配置，不写入文件。
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Read the last host-side observation, without opening a backup disk.
     Status { job: Option<String> },
     /// Observe active jobs. Press q or Ctrl+C to leave without stopping them.
@@ -89,6 +97,17 @@ fn main() -> Result<()> {
     if matches!(command, Cmd::ArchiveWorker) {
         return worker::child();
     }
+    if let Cmd::Init { dry_run } = command {
+        anyhow::ensure!(
+            !cli.json,
+            "init 是交互向导，不支持 --json。预览请用 init --dry-run"
+        );
+        return init::run(
+            cli.config.unwrap_or_else(|| "plugbak.local.toml".into()),
+            dry_run,
+        );
+    }
+    let config = cli.config.unwrap_or_else(|| "/etc/plugbak.toml".into());
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .context("system clock before epoch")?
@@ -100,7 +119,7 @@ fn main() -> Result<()> {
     } = command
     {
         return report::show(
-            &cli.config,
+            &config,
             job.as_deref(),
             filesystem.as_deref(),
             by_directory,
@@ -109,15 +128,17 @@ fn main() -> Result<()> {
         );
     }
     if let Cmd::Doctor { job } = command {
-        if !doctor::run(&cli.config, job.as_deref(), now, cli.json)? {
+        if !doctor::run(&config, job.as_deref(), now, cli.json)? {
             std::process::exit(1);
         }
         return Ok(());
     }
-    let cfg = Config::load(&cli.config)?;
+    let cfg = Config::load(&config)?;
     let task = |name| Task::new(&cfg, name, now);
     let result = match command {
-        Cmd::ArchiveWorker | Cmd::Analyze { .. } | Cmd::Doctor { .. } => unreachable!(),
+        Cmd::ArchiveWorker | Cmd::Init { .. } | Cmd::Analyze { .. } | Cmd::Doctor { .. } => {
+            unreachable!()
+        }
         Cmd::Status { job } => views::query(&cfg, job.as_deref(), now)?,
         Cmd::Watch { job, once } => return views::watch(&cfg, job.as_deref(), once, cli.json),
         Cmd::History { job } => return views::history(&cfg, job.as_deref(), now, cli.json),

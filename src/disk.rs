@@ -39,6 +39,21 @@ enum Access {
     Write,
 }
 
+pub fn validate_uuid(uuid: &str) -> Result<()> {
+    ensure!(
+        uuid.len() == 36
+            && uuid.bytes().enumerate().all(|(index, b)| {
+                if matches!(index, 8 | 13 | 18 | 23) {
+                    b == b'-'
+                } else {
+                    b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
+                }
+            }),
+        "expected a canonical lowercase Btrfs UUID"
+    );
+    Ok(())
+}
+
 impl Target {
     pub fn path(&self) -> &Path {
         match self {
@@ -61,17 +76,7 @@ impl Target {
             .context("expected an absolute target path")?;
         check_relative(Path::new(relative))?;
         if let Self::Btrfs { uuid, .. } = self {
-            ensure!(
-                uuid.len() == 36
-                    && uuid.bytes().enumerate().all(|(index, b)| {
-                        if matches!(index, 8 | 13 | 18 | 23) {
-                            b == b'-'
-                        } else {
-                            b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
-                        }
-                    }),
-                "expected a canonical lowercase Btrfs UUID"
-            );
+            validate_uuid(uuid)?;
         }
         Ok(())
     }

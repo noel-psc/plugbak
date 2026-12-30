@@ -1,3 +1,4 @@
+use crate::config::Schedule;
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Local};
 use plugbak::{check_name, progress::Phase, read_json, write_public_json};
@@ -59,11 +60,15 @@ pub struct Status {
     pub alert_days: u64,
 }
 
-pub fn same_day(a: u64, b: u64) -> bool {
+fn local_days(from: u64, to: u64) -> Option<i64> {
     let local = |t: u64| {
         DateTime::from_timestamp(t as i64, 0).map(|dt| dt.with_timezone(&Local).date_naive())
     };
-    local(a).is_some() && local(a) == local(b)
+    Some(local(to)?.signed_duration_since(local(from)?).num_days())
+}
+
+pub fn same_day(a: u64, b: u64) -> bool {
+    local_days(a, b) == Some(0)
 }
 
 pub fn due(last: Option<u64>, now: u64) -> bool {
@@ -86,7 +91,22 @@ impl Status {
         write_public_json(path, self)
     }
 
-    pub fn overdue(&mut self, now: u64) -> Option<u64> {
+    pub fn backup_due(&self, schedule: Schedule, now: u64) -> bool {
+        let interval = match schedule {
+            Schedule::Daily => 1,
+            Schedule::Weekly => 7,
+            Schedule::Manual => return false,
+        };
+        self.pending.is_some()
+            || self
+                .last_success
+                .as_ref()
+                .and_then(|point| local_days(point.created, now))
+                .is_none_or(|days| days >= interval)
+    }
+
+    pub fn overdue(&mut self, schedule: Schedule, now: u64) -> Option<u64> {
+        let reminder = schedule.reminder_after_days()?;
         let start = self
             .last_success
             .as_ref()
@@ -95,8 +115,8 @@ impl Status {
         let age = now.saturating_sub(start) / 86400;
         let next = if age >= 14 {
             14
-        } else if age >= 7 {
-            7
+        } else if age >= reminder {
+            reminder
         } else {
             0
         };

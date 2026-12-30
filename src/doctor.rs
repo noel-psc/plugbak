@@ -1,7 +1,7 @@
 //! Doctor only projects the public task observation. Raw errors can contain
 //! TOML source, state contents and private paths, so never forward them.
 use crate::{
-    config::{Config, Job},
+    config::{Config, Job, Schedule},
     jobs::Task,
     state,
     terminal::{Terminal, Tone, date_time, fit, size},
@@ -85,19 +85,33 @@ impl<'a> Report<'a> {
         self.scope = Some((task.name, task.job.target()));
         let physical = matches!(task.target, Target::Btrfs { .. });
         let kopia = matches!(task.job, Job::Kopia { .. });
+        let schedule = task.job.schedule();
+        let manual = schedule == Schedule::Manual;
         self.tools(task.cfg, physical, kopia);
-        if physical {
+        if manual {
+            self.add(Info, "manual", "手动任务，定时器不会执行备份或维护")
+                .next(format!("接入目标后运行 plugbak run {} 备份", task.name));
+        } else if physical {
             self.timer(task.name);
         } else {
-            self.add(Info, "manual", "目录任务，手动运行");
+            let period = if schedule == Schedule::Weekly {
+                "每周"
+            } else {
+                "每天"
+            };
+            self.add(
+                Info,
+                "schedule",
+                format!("目录任务，{period}备份，需由外部定时器触发 tick"),
+            );
         }
         let Ok(status) = task.query() else {
             self.add(Error, "state_unreadable", "本机状态无法读取或解析")
                 .next("保留原文件，检查状态目录的权限和 JSON 格式");
             return;
         };
-        self.backup(&status, task.name);
-        self.maintenance(&status, physical, task.name);
+        self.backup(&status, task.name, schedule);
+        self.maintenance(&status, physical, task.name, manual);
         self.space(&status, kopia, task.name);
     }
 
@@ -206,7 +220,7 @@ impl<'a> Report<'a> {
         check.data = json!({"unit":unit, "load_state":load, "active_state":active, "unit_file_state":enabled});
     }
 
-    fn backup(&mut self, status: &Value, job: &str) {
+    fn backup(&mut self, status: &Value, job: &str, schedule: Schedule) {
         let now = self.observed_at;
         let since = status["since"].as_u64();
         let success = status["last_success"]["created"].as_u64();
@@ -267,7 +281,9 @@ impl<'a> Report<'a> {
             _ => (Warning, "state_missing", "本机没有任务记录，登记情况未知"),
         };
         let check = self.add(level, code, message);
-        if level == Error {
+        if level == Error && schedule == Schedule::Manual {
+            check.next("查看上次手动执行时的输出");
+        } else if level == Error {
             check.next(format!(
                 "查看上次输出或 journalctl -u plugbak@{job}.service"
             ));
@@ -284,9 +300,11 @@ impl<'a> Report<'a> {
                 ));
         }
         // Desktop alert throttling must not hide an outstanding reminder.
-        if let Some(start) = success.or(since).filter(|&t| t <= now) {
+        if let Some(reminder) = schedule.reminder_after_days()
+            && let Some(start) = success.or(since).filter(|&t| t <= now)
+        {
             let days = (now - start) / 86400;
-            if days >= 7 {
+            if days >= reminder {
                 let level = if days >= 14 { Error } else { Warning };
                 let check = self.add(level, "backup_overdue", format!("已 {days} 天没有成功备份"));
                 check.data = json!({"age_days":days, "since":start, "basis":if success.is_some() {"last_success"} else {"since"}});
@@ -297,7 +315,7 @@ impl<'a> Report<'a> {
         }
     }
 
-    fn maintenance(&mut self, status: &Value, physical: bool, job: &str) {
+    fn maintenance(&mut self, status: &Value, physical: bool, job: &str, manual: bool) {
         if physical {
             if let Some(t) = status["last_health_check"].as_u64() {
                 self.add(Info, "health_recorded", "上次磁盘健康检查通过").at = Some(t);
@@ -330,8 +348,10 @@ impl<'a> Report<'a> {
                 };
                 let check = self.add(level, due, message);
                 if status["active"] != true && level == Warning {
-                    if physical {
+                    if physical && !manual {
                         check.next("接入目标，检查下次定时任务的执行结果");
+                    } else if field == "last_scrub" {
+                        check.next("手动任务不自动执行 scrub，请另行安排 Btrfs 校验");
                     } else {
                         check.next(format!("接入目标后运行 plugbak verify {job} 做恢复演练"));
                     }

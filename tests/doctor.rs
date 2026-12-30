@@ -127,7 +127,7 @@ fn s09_scoped_diagnosis_uses_host_observations_and_ignores_unrelated_jobs() {
     let report = lab.json(Some("docs"), 0);
     assert_eq!(check(&report, "backup_success")["at"], success);
     assert_eq!(check(&report, "space_recorded")["at"], lab.now - 60);
-    assert_eq!(check(&report, "manual")["target"], "usb");
+    assert_eq!(check(&report, "schedule")["target"], "usb");
     assert!(!report.to_string().contains("system"));
     let all = lab.json(None, 1);
     assert_eq!(check(&all, "state_unreadable")["job"], "system");

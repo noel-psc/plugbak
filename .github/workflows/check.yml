@@ -1,0 +1,14 @@
+name: check
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    container: fedora:latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: dnf -y install python3 rsync kopia systemd util-linux
+      - run: runuser -u nobody -- python3 -B -m unittest discover -v
+      - run: systemd-analyze verify systemd/backup-dispatch@.service systemd/backup-dispatch@.timer
+      - run: bash -n install.sh

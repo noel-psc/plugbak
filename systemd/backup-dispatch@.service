@@ -1,0 +1,19 @@
+[Unit]
+Description=Backup Dispatch (%i)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -IB /usr/local/libexec/backup-dispatch/dispatch.py %i
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
+Environment=LC_ALL=C.UTF-8
+PrivateMounts=yes
+PrivateTmp=yes
+StateDirectory=backup-dispatch
+StateDirectoryMode=0700
+UMask=0077
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+TimeoutStartSec=12h
+TimeoutStopSec=2min

@@ -1,0 +1,10 @@
+[Unit]
+Description=Check removable %i backup disk
+
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec=10min
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

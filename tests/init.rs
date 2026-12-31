@@ -213,6 +213,23 @@ fn first_launch_distinguishes_unknown_configs_from_explicit_read_only_choices() 
 }
 
 #[test]
+fn update_never_takes_piped_input_or_conflicting_actions_as_approval() {
+    let lab = Lab::new();
+    for args in [
+        &["update"][..],
+        &["update", "--system", "--rollback"],
+        &["update", "--check", "--system"],
+        &["update", "--config", "alternate.toml"],
+        &["update", "--json"],
+    ] {
+        let out = lab.cmd().args(args).output().unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty(), "{args:?}");
+    }
+    assert!(!lab.out.exists());
+    lab.no_target_writes();
+}
+
+#[test]
 fn uninstall_preview_does_not_open_a_config_or_grant_permission_to_remove() {
     let lab = Lab::new();
     fs::write(&lab.out, "not a trusted configuration").unwrap();

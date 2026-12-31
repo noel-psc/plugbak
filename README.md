@@ -33,6 +33,30 @@ PlugBak  还没有系统配置
 
 已有系统配置时，`plugbak` 直接显示备份短报。当前目录的 `plugbak.local.toml` 不会自动加载。选 3 可查看一份可信配置的状态，不会把它安装到系统。指定 `--config`、使用 `--json` 或重定向输入输出时不会弹出欢迎菜单。
 
+## 从 GitHub 更新
+
+在任意目录用普通用户运行：
+
+```bash
+plugbak update
+```
+
+命令需要 Git、Cargo 和编译依赖。它显示 [官方仓库 main 分支](https://github.com/noel-psc/plugbak/tree/main) 的完整提交号和链接。这里是开发分支，不是签名发行版。核对后输入 `y`，Cargo 才会构建该提交。构建期间即使 `main` 前进，也不会换成另一个版本。当前目录的 Git 仓库和未提交的修改不会参与构建。
+
+新程序先在临时目录接受检查，再由 Cargo 更新用户命令。只有检测到独立的系统安装时才会询问是否用 `sudo` 同步。回车默认拒绝；如果只更新了用户命令，定时任务继续使用原来的系统程序。请不要用 `sudo` 下载或编译源码。
+
+| 命令 | 用途 |
+| --- | --- |
+| `plugbak update --check` | 只查看远端提交，不构建、不安装。直接从源码安装的版本可能没有记录提交号。 |
+| `plugbak update --system` | 离线同步当前 Cargo 程序和内置模板。适合上次没有授权、系统任务忙或从本地源码更新的情况。 |
+| `plugbak update --rollback` | 离线回退系统组件，优先恢复中断的更新。不回退 Cargo 用户命令或任何备份数据。 |
+
+系统更新需要已安装的系统副本。备份运行时请等待任务结束再更新；无需为了更新而禁用定时器。配置、凭据、登记信息、索引和备份不参与替换。旧版 `install.sh` 安装没有收据，首次同步会先核对原有程序特征、权限和模板，再备份和接管。这不证明旧程序的来源，只应接管自己信任的安装。
+
+系统副本保留一代回退文件，位于 `/etc/plugbak/rollback/`。如果更新中断并留下 `/etc/plugbak/update.pending/`，系统任务会停止写入。用 Cargo 副本运行 `"$HOME/.cargo/bin/plugbak" update --rollback`，先恢复这次更新前的状态。遇到校验错误时保留现场，不要手动删除安装记录或回退目录。
+
+如果旧版本还没有 `update` 命令，先在包含新版源码的项目目录运行一次 `cargo install --locked --path .`。已有系统副本的用户随后运行 `"$HOME/.cargo/bin/plugbak" update --system`。以后只需 `plugbak update`。
+
 ## 选择来源和目标
 
 `plugbak init --quick` 建立一个名为 `personal` 的资料归档任务，目标名为 `media`。先看推荐的来源和保留方式，再输入编号（如 `1,3`），或回车全选。推荐范围限于主目录下已有的真实目录，优先使用 XDG 设置的本地名称，不穿过符号链接或其他挂载。
@@ -172,6 +196,6 @@ systemctl list-units 'plugbak@*'
 sudo /usr/local/bin/plugbak uninstall --confirm
 ```
 
-确认后只移除匹配安装记录的系统程序、两份模板和 `/etc/plugbak/installed.json`。有活动任务、启用的实例、组件被修改或缺少安装记录时拒绝删除。旧版 `install.sh` 没有创建记录，不会被新版卸载命令自动接管。
+确认后只移除匹配安装记录的系统程序、两份模板、`/etc/plugbak/installed.json` 和已核对的程序回退副本。有活动任务、启用的实例、组件被修改或缺少安装记录时拒绝删除。旧脚本安装的组件须先通过 `plugbak update --system` 核对并接管。
 
 配置、Kopia 密码和仓库绑定、主机索引、设备标识、恢复点都保留。要继续使用原系统配置，重新安装个人命令后运行 `sudo "$HOME/.cargo/bin/plugbak" install`，省略 `--config`。核对任务和设备后再按需启用定时器。

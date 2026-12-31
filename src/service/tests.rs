@@ -1,7 +1,7 @@
 use super::*;
 use std::os::unix::fs::symlink;
 
-fn image() -> tempfile::TempDir {
+pub(super) fn image() -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
     for dir in [
         "etc/systemd/system",

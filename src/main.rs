@@ -9,6 +9,7 @@ mod review;
 mod service;
 mod state;
 mod terminal;
+mod update;
 mod views;
 mod worker;
 
@@ -19,6 +20,7 @@ use jobs::{Mode, Task};
 use std::{io::IsTerminal, path::PathBuf};
 
 const SYSTEM_CONFIG: &str = "/etc/plugbak.toml";
+const SYSTEM_BIN: &str = "/usr/local/bin/plugbak";
 const DRAFT: &str = "plugbak.local.toml";
 
 #[derive(Parser)]
@@ -27,7 +29,7 @@ struct Cli {
     /// 默认读取 /etc/plugbak.toml。init 默认写入 ./plugbak.local.toml。
     #[arg(long, global = true, value_name = "FILE")]
     config: Option<PathBuf>,
-    /// Emit machine-readable output (except the interactive init wizard).
+    /// 输出机器可读结果。init、install、update 和 uninstall 不支持此选项。
     #[arg(long, global = true)]
     json: bool,
     #[command(subcommand)]
@@ -47,6 +49,8 @@ enum Cmd {
     },
     /// 从当前程序安装系统副本和 systemd 模板。首次安装需 --config，不启用任务。
     Install,
+    /// 查看 GitHub main 的提交，经确认后更新 Cargo 命令和已有的系统副本。
+    Update(update::Options),
     /// 预览移除系统副本和模板。保留配置、凭据、索引和备份。
     Uninstall {
         /// 确认仅移除经过核对的系统组件。
@@ -123,6 +127,13 @@ fn main() -> Result<()> {
         ensure!(!cli.json, "install 不支持 --json");
         return service::install(cli.config.as_deref());
     }
+    if let Cmd::Update(options) = command {
+        ensure!(
+            !cli.json && cli.config.is_none(),
+            "update 不接受 --config 或 --json；只查看远端提交请用 update --check"
+        );
+        return update::run(options);
+    }
     if let Cmd::Uninstall { confirm } = command {
         ensure!(
             !cli.json && cli.config.is_none(),
@@ -192,6 +203,7 @@ fn main() -> Result<()> {
         | Cmd::Analyze { .. }
         | Cmd::Doctor { .. }
         | Cmd::Install
+        | Cmd::Update(_)
         | Cmd::Uninstall { .. } => unreachable!(),
         Cmd::Status { job } => views::query(&cfg, job.as_deref(), now)?,
         Cmd::Watch { job, once } => return views::watch(&cfg, job.as_deref(), once, cli.json),

@@ -15,6 +15,7 @@ use tempfile::TempDir;
 struct Lab {
     dir: TempDir,
     out: PathBuf,
+    xdg: Option<PathBuf>,
 }
 impl Lab {
     fn new() -> Self {
@@ -25,15 +26,34 @@ impl Lab {
         fs::write(dir.path().join("home/docs/报告"), b"first version").unwrap();
         fs::write(dir.path().join("home/docs/临时/private"), b"not backed up").unwrap();
         let out = dir.path().join("plugbak.local.toml");
-        Self { dir, out }
+        Self {
+            dir,
+            out,
+            xdg: None,
+        }
+    }
+    fn common_dirs(&self) -> PathBuf {
+        let home = self.dir.path().join("home");
+        for name in ["Documents", "Pictures", "Videos", "Music"] {
+            fs::create_dir(home.join(name)).unwrap();
+        }
+        home
+    }
+    fn config(&self) -> serde_json::Value {
+        toml::from_str(&fs::read_to_string(&self.out).unwrap()).unwrap()
     }
     fn cmd(&self) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_plugbak"));
         c.current_dir(self.dir.path())
             .env("HOME", self.dir.path().join("home"))
             .env_remove("XDG_STATE_HOME")
+            .env_remove("XDG_CONFIG_HOME")
+            .env("TERM", "xterm")
             .env_remove("PLUGBAK_FAULT")
             .env("NO_COLOR", "1");
+        if let Some(dir) = &self.xdg {
+            c.env("XDG_CONFIG_HOME", dir);
+        }
         let tools = self.dir.path().join("tools");
         if tools.is_dir() {
             c.env("PATH", tools);
@@ -56,6 +76,21 @@ impl Lab {
         out
     }
     fn session(&self, args: &[&str], answers: &[&str], race: bool) -> (bool, String) {
+        self.run_pty(
+            std::iter::once("init").chain(args.iter().copied()),
+            answers,
+            race,
+        )
+    }
+    fn interactive(&self, args: &[&str], answers: &[&str], race: bool) -> (bool, String) {
+        self.run_pty(args.iter().copied(), answers, race)
+    }
+    fn run_pty<'a>(
+        &self,
+        args: impl Iterator<Item = &'a str>,
+        answers: &[&str],
+        race: bool,
+    ) -> (bool, String) {
         let (mut a, mut b) = (-1, -1);
         let size = libc::winsize {
             ws_row: 30,
@@ -77,9 +112,9 @@ impl Lab {
             );
             (File::from_raw_fd(a), File::from_raw_fd(b))
         };
+        // Drop the Command's slave descriptors before waiting for PTY hangup.
         let mut child = self
             .cmd()
-            .arg("init")
             .args(args)
             .stdin(slave.try_clone().unwrap())
             .stdout(slave.try_clone().unwrap())
@@ -144,6 +179,290 @@ impl Lab {
         );
         assert!(!self.dir.path().join("home/.local").exists());
     }
+}
+
+#[test]
+#[ignore = "run in an isolated environment without /etc/plugbak.toml"]
+fn first_launch_distinguishes_unknown_configs_from_explicit_read_only_choices() {
+    let lab = Lab::new();
+    lab.common_dirs();
+    let plain = lab.cmd().output().unwrap();
+    assert!(!plain.status.success() && plain.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&plain.stderr).contains("plugbak init"));
+    for args in [&["--config", "missing.toml"][..], &["--json"], &["status"]] {
+        let (ok, text) = lab.interactive(args, &["1", "", "1", "disk", "", "y"], false);
+        assert!(!ok && !text.contains('›') && !lab.out.exists(), "{text}");
+    }
+    let (ok, text) = lab.interactive(&[], &["2", ":q"], false);
+    assert!(
+        ok && text.contains("备份方式") && !lab.out.exists(),
+        "{text}"
+    );
+    let (ok, text) = lab.interactive(&[], &["4"], false);
+    assert!(ok && text.contains("可用") && !lab.out.exists(), "{text}");
+    let (ok, text) = lab.interactive(&[], &["", "1,3", "1", "disk", "", "y"], false);
+    assert!(ok && lab.out.is_file(), "{text}");
+    let saved = fs::read(&lab.out).unwrap();
+    let (ok, text) = lab.interactive(&[], &["3", ":b", ":q"], false);
+    assert!(ok && !text.contains("personal"), "{text}");
+    let (ok, text) = lab.interactive(&[], &["3", ""], false);
+    assert!(ok && text.contains("personal"), "{text}");
+    let (ok, text) = lab.interactive(&[], &["1", "plugbak.local.toml", ":q"], false);
+    assert!(ok && fs::read(&lab.out).unwrap() == saved, "{text}");
+    lab.no_target_writes();
+}
+
+#[test]
+fn uninstall_preview_does_not_open_a_config_or_grant_permission_to_remove() {
+    let lab = Lab::new();
+    fs::write(&lab.out, "not a trusted configuration").unwrap();
+    let preview = lab.cmd().arg("uninstall").output().unwrap();
+    let text = String::from_utf8(preview.stdout).unwrap();
+    assert!(preview.status.success() && text.contains("--confirm") && text.contains("保留"));
+    assert!(
+        !lab.cmd()
+            .args(["uninstall", "--config", "plugbak.local.toml"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(
+        fs::read_to_string(&lab.out).unwrap(),
+        "not a trusted configuration"
+    );
+    lab.no_target_writes();
+}
+
+#[test]
+fn quick_shows_paths_and_retention_before_target_choice_and_saves_manual_defaults() {
+    let lab = Lab::new();
+    let home = lab.common_dirs();
+    let (ok, screen) = lab.interactive(&["init", "--quick"], &["", "1", "disk", "", "y"], false);
+    assert!(ok && lab.out.is_file(), "{screen}");
+    let (menu, _) = screen.split_once("目标类型").unwrap();
+    for name in ["Documents", "Pictures", "Videos", "Music"] {
+        assert!(menu.contains(home.join(name).to_str().unwrap()), "{menu}");
+    }
+    assert!(menu.contains("所有版本") && menu.contains("180 天") && menu.contains("30 天"));
+    assert!(menu.contains("删除前最后一版"));
+    let config = lab.config();
+    assert_eq!(config["targets"]["media"]["type"], "directory");
+    assert_eq!(
+        config["jobs"]["personal"],
+        serde_json::json!({
+            "engine": "archive", "target": "media", "source": home, "schedule": "manual",
+            "rules": [
+                {"path": "Documents", "mode": "archive"},
+                {"path": "Pictures", "mode": "archive"},
+                {"path": "Videos", "mode": "preserve", "days": 180},
+                {"path": "Music", "mode": "preserve", "days": 30}
+            ]
+        })
+    );
+    assert!(screen.contains("enroll media") && screen.contains("run personal"));
+    assert!(!screen.contains("sudo"));
+    lab.checked(&["check-config"]);
+    lab.no_target_writes();
+}
+
+#[test]
+fn quick_honors_localized_xdg_paths_without_duplicating_or_nesting_rules() {
+    let mut lab = Lab::new();
+    let home = lab.common_dirs();
+    let xdg = home.join("设置");
+    fs::create_dir(&xdg).unwrap();
+    fs::write(
+        xdg.join("user-dirs.dirs"),
+        format!(
+            r#"# Only the four archive categories are relevant.
+XDG_DOCUMENTS_DIR="$HOME/docs"
+XDG_PICTURES_DIR="$HOME/docs/临时"
+XDG_VIDEOS_DIR="{}/照片 集"
+XDG_MUSIC_DIR="$HOME/docs"
+XDG_DOWNLOAD_DIR="$HOME/Music"
+"#,
+            home.display()
+        ),
+    )
+    .unwrap();
+    lab.xdg = Some(xdg);
+    let (ok, screen) = lab.session(&["--quick"], &["", "1", "disk", "", "y"], false);
+    assert!(ok && lab.out.is_file(), "{screen}");
+    assert_eq!(
+        lab.config()["jobs"]["personal"]["rules"],
+        serde_json::json!([
+            {"path": "docs", "mode": "archive"},
+            {"path": "照片 集", "mode": "preserve", "days": 180}
+        ])
+    );
+    lab.no_target_writes();
+}
+
+#[test]
+fn quick_rejects_disabled_linked_outside_and_unsafe_dirs_then_allows_custom_setup() {
+    let lab = Lab::new();
+    let home = lab.common_dirs();
+    fs::create_dir(home.join(".config")).unwrap();
+    fs::create_dir(home.join("bad\u{202e}name")).unwrap();
+    symlink("docs", home.join("alias")).unwrap();
+    fs::write(
+        home.join(".config/user-dirs.dirs"),
+        format!(
+            r#": > xdg-was-executed
+XDG_DOCUMENTS_DIR="$HOME/"
+XDG_PICTURES_DIR="$HOME/alias/临时"
+XDG_VIDEOS_DIR="{}/disk"
+XDG_MUSIC_DIR="$HOME/bad{}name"
+"#,
+            lab.dir.path().display(),
+            '\u{202e}'
+        ),
+    )
+    .unwrap();
+    let (ok, screen) = lab.session(
+        &["--quick"],
+        &["", "", "", "", "disk", "", "docs", "", "", "", "", "", "y"],
+        false,
+    );
+    assert!(
+        ok && screen.contains("已转入自定义") && lab.out.is_file(),
+        "{screen}"
+    );
+    assert!(!screen.contains('\u{202e}'));
+    assert!(!lab.dir.path().join("xdg-was-executed").exists());
+    assert_eq!(
+        lab.config()["jobs"]["personal"]["rules"],
+        serde_json::json!([{"path": "docs", "mode": "archive"}])
+    );
+    lab.no_target_writes();
+}
+
+#[test]
+fn quick_back_replaces_the_selection_and_revalidates_target_config_and_state() {
+    let lab = Lab::new();
+    lab.common_dirs();
+    symlink("disk", lab.dir.path().join("alias")).unwrap();
+    let (ok, screen) = lab.session(
+        &["--quick"],
+        &[
+            "c",
+            ":b",
+            "5",
+            "1,1",
+            "1",
+            "",
+            "1",
+            "disk",
+            "",
+            ":b",
+            ":b",
+            ":b",
+            ":b",
+            "2, 4",
+            "1",
+            "alias",
+            ".",
+            "home/Pictures",
+            "disk",
+            "disk",
+            "home/Music",
+            "",
+            "yes",
+        ],
+        false,
+    );
+    assert!(ok && lab.out.is_file(), "{screen}");
+    for message in [
+        "备份方式",
+        "1 到 4",
+        "重复",
+        "1 到 3",
+        "符号链接",
+        "配置应保存在目标之外",
+        "互相包含",
+        "状态目录不能与目标重叠",
+        "状态目录不能与归档来源重叠",
+    ] {
+        assert!(screen.contains(message), "missing {message}: {screen}");
+    }
+    assert_eq!(
+        lab.config()["jobs"]["personal"]["rules"],
+        serde_json::json!([
+            {"path": "Pictures", "mode": "archive"},
+            {"path": "Music", "mode": "preserve", "days": 30}
+        ])
+    );
+    lab.no_target_writes();
+}
+
+#[test]
+fn quick_preview_cancel_and_eof_do_not_save_or_follow_symlinks() {
+    let lab = Lab::new();
+    let home = lab.dir.path().join("home");
+    fs::create_dir(home.join("Documents")).unwrap();
+    symlink("docs", home.join("Pictures")).unwrap();
+    fs::create_dir(home.join(".config")).unwrap();
+    fs::write(home.join("hints"), "XDG_DOCUMENTS_DIR=\"$HOME/docs\"\n").unwrap();
+    symlink("../hints", home.join(".config/user-dirs.dirs")).unwrap();
+    for answers in [
+        &[":q"][..],
+        &["", "1", "disk", ""][..],
+        &["", "1", "disk", "", ""][..],
+    ] {
+        let (ok, screen) = lab.session(&["--quick"], answers, false);
+        assert!(ok && screen.contains("取消"), "{screen}");
+        assert!(!lab.out.exists());
+    }
+    let (ok, screen) = lab.session(&["--quick", "--dry-run"], &["", "1", "disk", ""], false);
+    assert!(
+        ok && screen.contains("仅预览") && screen.contains("Documents"),
+        "{screen}"
+    );
+    assert!(!screen.contains("Pictures") && !screen.contains("Videos"));
+    assert!(!screen.contains("enroll ") && !screen.contains("install --config"));
+    assert!(!lab.out.exists());
+    lab.no_target_writes();
+}
+
+#[test]
+fn quick_offline_btrfs_requires_an_account_and_prints_quoted_install_steps_only_after_save() {
+    let mut lab = Lab::new();
+    lab.common_dirs();
+    let user = Command::new("id").arg("-un").output().unwrap();
+    assert!(user.status.success());
+    let username = std::str::from_utf8(&user.stdout).unwrap().trim();
+    let filename = "family's backup.toml";
+    lab.out = lab.dir.path().join(filename);
+    let uuid = "11111111-2222-4333-8444-555555555555";
+    let (ok, screen) = lab.session(
+        &["--quick", "--config", filename],
+        &[
+            "3", "3", "invalid", uuid, "disk", "", "root", username, "-", "y",
+        ],
+        false,
+    );
+    assert!(ok && lab.out.is_file(), "{screen}");
+    let config = lab.config();
+    assert_eq!(config["targets"]["media"]["uuid"], uuid);
+    assert_eq!(config["jobs"]["personal"]["schedule"], "daily");
+    assert_eq!(config["archive_user"], username);
+    assert!(config.get("notify_user").is_none());
+    let exe = fs::canonicalize(env!("CARGO_BIN_EXE_plugbak")).unwrap();
+    let command = format!(
+        "sudo '{}' install --config '{}/family'\\''s backup.toml'",
+        exe.to_str().unwrap().replace('\'', "'\\''"),
+        lab.dir.path().to_str().unwrap().replace('\'', "'\\''")
+    );
+    let (before, after) = screen.split_once("已保存").unwrap();
+    assert!(
+        !before.contains("sudo ") && after.contains(&command),
+        "{screen}"
+    );
+    assert!(after.contains("sudo /usr/local/bin/plugbak enroll media"));
+    assert!(!after.contains("sudo plugbak") && after.contains("另行启用"));
+    lab.checked(&["check-config"]);
+    lab.no_target_writes();
 }
 
 #[test]

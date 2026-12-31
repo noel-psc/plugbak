@@ -1,4 +1,7 @@
 //! Interactive setup only prepares a host configuration. Enrollment stays separate.
+mod quick;
+mod welcome;
+
 use crate::{
     config::{Config, Job, Schedule},
     devices::{self, Disk},
@@ -20,6 +23,7 @@ use std::{
     os::{fd::AsRawFd, unix::fs::PermissionsExt},
     path::{Path, PathBuf},
 };
+pub(super) use welcome::welcome;
 
 #[derive(Debug)]
 enum Navigation {
@@ -46,6 +50,20 @@ struct Dialog {
 // Replaying validated answers reconstructs the draft after :b. A changed choice
 // cannot leave old target definitions or retention rules in the final file.
 impl Dialog {
+    fn new(home: PathBuf, output: PathBuf) -> Result<Self> {
+        let mut nonce = [0u8; 8];
+        openssl::rand::rand_bytes(&mut nonce)?;
+        Ok(Self {
+            term: Terminal::detect(),
+            home,
+            output,
+            disks: None,
+            answers: Vec::new(),
+            cursor: 0,
+            identity: format!("{:016x}", u64::from_be_bytes(nonce)),
+        })
+    }
+
     fn section(&self, label: &str) {
         if self.cursor == self.answers.len() {
             println!("\n{}", self.term.paint(Tone::Strong, label));
@@ -174,9 +192,14 @@ impl Dialog {
         Ok(ids.swap_remove(n - 1))
     }
 
-    fn target(&mut self, cfg: &mut Config, archive: bool) -> Result<String> {
+    fn target(&mut self, cfg: &mut Config, archive: bool, quick_rules: &[Rule]) -> Result<String> {
         let targets = &mut cfg.targets;
-        self.section("2 / 4  备份到哪里");
+        let quick = !quick_rules.is_empty();
+        self.section(if quick {
+            "2 / 2  备份到哪里 · media\n本地目录仅手动，Btrfs 每天"
+        } else {
+            "2 / 4  备份到哪里"
+        });
         let mut menu = String::from(
             "  1  本地目录，适合试用\n  2  从已连接的 Btrfs 设备中选择\n  3  手动填写 Btrfs UUID，不扫描设备\n",
         );
@@ -188,7 +211,7 @@ impl Dialog {
             ));
         }
         menu.push_str("目标类型");
-        let choice = self.select(&menu, "1", targets.len() + 3)?;
+        let choice = self.select(&menu, if quick { "" } else { "1" }, targets.len() + 3)?;
         if choice >= 4 {
             return Ok(targets.keys().nth(choice - 4).unwrap().clone());
         }
@@ -197,7 +220,11 @@ impl Dialog {
         } else {
             None
         };
-        let key = self.name("目标名", if archive { "media" } else { "system" }, targets)?;
+        let key = if quick {
+            "media".to_owned()
+        } else {
+            self.name("目标名", if archive { "media" } else { "system" }, targets)?
+        };
         let uuid = match choice {
             2 => selected,
             3 => Some(self.ask("文件系统 UUID（不是 PARTUUID）", "", |s| {
@@ -217,7 +244,9 @@ impl Dialog {
         let (label, default) = if uuid.is_some() {
             (
                 "已存在的挂载目录",
-                if archive {
+                if quick {
+                    ""
+                } else if archive {
                     "/mnt/archive"
                 } else {
                     "/mnt/backup"
@@ -237,10 +266,14 @@ impl Dialog {
                 !targets.values().any(|t| overlap(&p, t.path())),
                 "目标目录重叠。共用一块盘时请返回并复用原目标。"
             );
+            ensure!(
+                !overlaps_archive(&p, &home, quick_rules),
+                "归档目录与备份目标不能互相包含。"
+            );
             for job in cfg.jobs.values() {
                 match job {
                     Job::Archive { source, rules, .. } => ensure!(
-                        !rules.iter().any(|r| overlap(&p, &source.join(&r.path))),
+                        !overlaps_archive(&p, source, rules),
                         "目标不能与其他任务的归档来源重叠。"
                     ),
                     Job::Kopia { source, config, .. } => ensure!(
@@ -356,7 +389,7 @@ impl Dialog {
             if archive { "personal" } else { "system" },
             &cfg.jobs,
         )?;
-        let target = self.target(cfg, archive)?;
+        let target = self.target(cfg, archive, &[])?;
         let physical = matches!(cfg.targets[&target], Target::Btrfs { .. });
         let home = self.home.clone();
         self.section("3 / 4  选择来源");
@@ -449,7 +482,7 @@ impl Dialog {
         )
     }
 
-    fn collect(&mut self) -> Result<Config> {
+    fn collect(&mut self, choices: &[Rule]) -> Result<Config> {
         let mut cfg = Config {
             targets: BTreeMap::new(),
             jobs: BTreeMap::new(),
@@ -457,10 +490,27 @@ impl Dialog {
             archive_user: None,
             notify_user: None,
         };
-        loop {
-            self.add_job(&mut cfg)?;
-            if !self.yes("再添加一个任务？(y/n)")? {
-                break;
+        if let Some(rules) = self.quick_rules(choices)? {
+            let target = self.target(&mut cfg, true, &rules)?;
+            let schedule = match cfg.targets[&target] {
+                Target::Btrfs { .. } => Schedule::Daily,
+                Target::Directory { .. } => Schedule::Manual,
+            };
+            cfg.jobs.insert(
+                "personal".to_owned(),
+                Job::Archive {
+                    source: self.home.clone(),
+                    target,
+                    rules,
+                    schedule,
+                },
+            );
+        } else {
+            loop {
+                self.add_job(&mut cfg)?;
+                if !self.yes("再添加一个任务？(y/n)")? {
+                    break;
+                }
             }
         }
         let automatic = cfg.jobs.values().any(|j| j.schedule() != Schedule::Manual);
@@ -496,7 +546,7 @@ impl Dialog {
                 for job in cfg.jobs.values() {
                     if let Job::Archive { source, rules, .. } = job {
                         ensure!(
-                            !rules.iter().any(|r| overlap(&p, &source.join(&r.path))),
+                            !overlaps_archive(&p, source, rules),
                             "状态目录不能与归档来源重叠。"
                         );
                     }
@@ -528,8 +578,8 @@ impl Dialog {
         Ok(cfg)
     }
 
-    fn preview(&mut self, dry_run: bool) -> Result<(Config, String)> {
-        let cfg = self.collect()?;
+    fn preview(&mut self, dry_run: bool, choices: &[Rule]) -> Result<(Config, String)> {
+        let cfg = self.collect(choices)?;
         let text = toml::to_string_pretty(&cfg)?;
         // Check the exact serialization, through the same parser as check-config.
         let checked = Config::parse(&text)?;
@@ -559,14 +609,7 @@ impl Dialog {
                 Job::Archive { source, rules, .. } => {
                     println!("  来源  {}", source.display());
                     for rule in rules {
-                        let policy = match rule.policy {
-                            Policy::Archive => "永久归档".into(),
-                            Policy::Preserve { days } => {
-                                format!("历史 {days} 天，永久保留删除前最后一版")
-                            }
-                            Policy::Snapshot { days } => format!("快照 {days} 天，过期可清理"),
-                            Policy::Exclude => "排除".into(),
-                        };
+                        let policy = policy_label(&rule.policy);
                         println!("    {}  ·  {policy}", rule.path.display());
                     }
                 }
@@ -606,6 +649,19 @@ impl Dialog {
     }
 }
 
+fn policy_label(policy: &Policy) -> String {
+    match policy {
+        Policy::Archive => "永久归档，保留所有版本".into(),
+        Policy::Preserve { days } => format!("修改历史 {days} 天，永久保留删除前最后一版"),
+        Policy::Snapshot { days } => format!("快照 {days} 天，过期可清理"),
+        Policy::Exclude => "排除".into(),
+    }
+}
+
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 fn unsafe_text(s: &str) -> bool {
     s.chars()
         .any(|c| c.is_control() || matches!(c,'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
@@ -622,6 +678,9 @@ fn has_uuid(targets: &BTreeMap<String, Target>, id: &str) -> bool {
 }
 fn overlap(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
+}
+fn overlaps_archive(path: &Path, source: &Path, rules: &[Rule]) -> bool {
+    rules.iter().any(|r| overlap(path, &source.join(&r.path)))
 }
 fn absolute(s: &str, home: &Path) -> Result<PathBuf> {
     ensure!(!s.is_empty(), "请填写路径。");
@@ -702,7 +761,15 @@ impl Destination {
     }
 }
 
-pub fn run(output: PathBuf, dry_run: bool) -> Result<()> {
+fn home_dir() -> Result<PathBuf> {
+    env::var("HOME")
+        .ok()
+        .filter(|s| Path::new(s).is_absolute() && !unsafe_text(s))
+        .map(PathBuf::from)
+        .context("HOME 不是有效的绝对路径。")
+}
+
+pub fn run(output: PathBuf, dry_run: bool, quick: bool) -> Result<()> {
     ensure!(
         io::stdin().is_terminal() && io::stdout().is_terminal(),
         "请在交互终端运行 plugbak init。自动化配置可使用 config.example.toml 和 check-config。"
@@ -711,10 +778,7 @@ pub fn run(output: PathBuf, dry_run: bool) -> Result<()> {
         !rustix::process::geteuid().is_root(),
         "请使用普通用户运行 init，安装和登记是独立步骤。"
     );
-    let home = env::var("HOME")
-        .ok()
-        .filter(|s| Path::new(s).is_absolute() && !unsafe_text(s))
-        .context("HOME 不是有效的绝对路径。")?;
+    let home = home_dir()?;
     let output = std::path::absolute(output)?;
     let name = output
         .to_str()
@@ -726,19 +790,9 @@ pub fn run(output: PathBuf, dry_run: bool) -> Result<()> {
     } else {
         Some(Destination::open(&output)?)
     };
-    let mut nonce = [0u8; 8];
-    openssl::rand::rand_bytes(&mut nonce)?;
-    let mut ui = Dialog {
-        term: Terminal::detect(),
-        home: home.into(),
-        output: output.clone(),
-        disks: None,
-        answers: Vec::new(),
-        cursor: 0,
-        identity: format!("{:016x}", u64::from_be_bytes(nonce)),
-    };
+    let mut ui = Dialog::new(home, output.clone())?;
     println!(
-        "{}  只生成配置，不登记、不挂盘、不启动任务。",
+        "{}  只生成配置，不登记、不挂盘、不启动备份。",
         ui.term.paint(Tone::Strong, "PlugBak")
     );
     println!(
@@ -746,9 +800,19 @@ pub fn run(output: PathBuf, dry_run: bool) -> Result<()> {
         ui.term
             .paint(Tone::Muted, "回车接受默认值    :b 上一问    :q 取消")
     );
+    // Keep numbering stable when replaying answers after :b.
+    let choices = if quick {
+        let choices = quick::discover(&ui.home);
+        if choices.is_empty() {
+            println!("未找到可推荐的常用目录，已转入自定义设置。请自行指定来源。");
+        }
+        choices
+    } else {
+        Vec::new()
+    };
     let (config, text) = loop {
         ui.cursor = 0;
-        match ui.preview(dry_run) {
+        match ui.preview(dry_run, &choices) {
             Ok(text) => break text,
             Err(e) => match e.downcast_ref::<Navigation>() {
                 Some(Navigation::Back) => {
@@ -765,24 +829,34 @@ pub fn run(output: PathBuf, dry_run: bool) -> Result<()> {
     if let Some(dest) = destination {
         dest.save(&text)?;
         println!("{}  {name}  (0600)", ui.term.paint(Tone::Good, "已保存"));
-        let cmd = format!("plugbak --config '{}'", name.replace('\'', "'\\''"));
+        let quoted = shell_quote(name);
         println!("已通过配置校验，尚未登记目标或启动备份。");
-        if config
-            .targets
+        let automatic = config
+            .jobs
             .values()
-            .any(|t| matches!(t, Target::Btrfs { .. }))
+            .any(|j| j.schedule() != Schedule::Manual);
+        if automatic
             || config
-                .jobs
+                .targets
                 .values()
-                .any(|j| j.schedule() != Schedule::Manual)
+                .any(|t| matches!(t, Target::Btrfs { .. }))
         {
-            println!(
-                "按 README 安装这份配置。核对设备后逐个登记，再手动验收；自动任务需要另行启用 timer。"
-            );
+            let exe = env::current_exe().context("配置已保存，但无法确定当前程序路径。")?;
+            let exe = exe
+                .to_str()
+                .filter(|s| !unsafe_text(s))
+                .context("配置已保存，但无法安全显示当前程序路径。")?;
+            println!("先安装当前程序和这份配置：");
+            println!("  sudo {} install --config {quoted}", shell_quote(exe));
+            println!("安装后核对目标，逐个登记并手动验证备份：");
             for key in config.targets.keys() {
-                println!("  sudo plugbak enroll {key}");
+                println!("  sudo /usr/local/bin/plugbak enroll {key}");
+            }
+            if automatic {
+                println!("验证通过后，还需另行启用对应任务的定时器。");
             }
         } else {
+            let cmd = format!("plugbak --config {quoted}");
             println!("核对目标后，可手动登记并首次备份：");
             for key in config.targets.keys() {
                 println!("  {cmd} enroll {key}");

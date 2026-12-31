@@ -59,6 +59,48 @@ struct Report<'a> {
     scope: Option<(&'a str, &'a str)>,
 }
 
+// The service has a fixed search path, including for directory-backed jobs.
+// Its unprivileged rsync worker and physical disk probes use narrower paths.
+pub(super) fn executables(
+    cfg: &Config,
+    physical: bool,
+    kopia: bool,
+    system: bool,
+) -> (Vec<&'static str>, Vec<&'static str>) {
+    let path = if system {
+        "/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into()
+    } else {
+        env::var_os("PATH").unwrap_or_default()
+    };
+    let mut required = vec![if kopia { "kopia" } else { "rsync" }];
+    if physical {
+        required.extend(["smartctl", "btrfs"]);
+    }
+    if system && !kopia {
+        required.extend(["id", "setpriv"]);
+    }
+    let mut missing = Vec::new();
+    for &tool in &required {
+        let search = match tool {
+            "rsync" if system => std::ffi::OsStr::new("/usr/bin:/bin"),
+            "smartctl" | "btrfs" => std::ffi::OsStr::new("/usr/sbin:/usr/bin:/sbin:/bin"),
+            _ => path.as_os_str(),
+        };
+        if !env::split_paths(search).any(|dir| {
+            if !dir.is_absolute() || dir.components().any(|c| c == Component::ParentDir) {
+                return false;
+            }
+            let file = dir.join(tool);
+            !cfg.targets.values().any(|t| file.starts_with(t.path()))
+                && file.is_file()
+                && access(&file, Access::EXEC_OK).is_ok()
+        }) {
+            missing.push(tool);
+        }
+    }
+    (required, missing)
+}
+
 impl<'a> Report<'a> {
     fn add(
         &mut self,
@@ -116,42 +158,10 @@ impl<'a> Report<'a> {
     }
 
     fn tools(&mut self, cfg: &Config, physical: bool, kopia: bool) {
-        // The system service and its unprivileged archive worker set PATH
-        // explicitly. Directory jobs run with the caller's environment.
-        let path = if physical {
-            "/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into()
-        } else {
-            env::var_os("PATH").unwrap_or_default()
-        };
-        let mut required = vec![if kopia { "kopia" } else { "rsync" }];
-        if physical {
-            required.extend(["smartctl", "btrfs"]);
-            if !kopia {
-                required.extend(["id", "setpriv"]);
-                if cfg.archive_user.as_deref().is_none_or(str::is_empty) {
-                    self.add(Error, "archive_user_missing", "系统归档任务缺少普通用户")
-                        .next("在配置中指定非 root 的 archive_user");
-                }
-            }
-        }
-        let mut missing = Vec::new();
-        for &tool in &required {
-            let search = match tool {
-                "rsync" if physical => std::ffi::OsStr::new("/usr/bin:/bin"),
-                "smartctl" | "btrfs" => std::ffi::OsStr::new("/usr/sbin:/usr/bin:/sbin:/bin"),
-                _ => path.as_os_str(),
-            };
-            if !env::split_paths(search).any(|dir| {
-                if !dir.is_absolute() || dir.components().any(|c| c == Component::ParentDir) {
-                    return false;
-                }
-                let file = dir.join(tool);
-                !cfg.targets.values().any(|t| file.starts_with(t.path()))
-                    && file.is_file()
-                    && access(&file, Access::EXEC_OK).is_ok()
-            }) {
-                missing.push(tool);
-            }
+        let (required, missing) = executables(cfg, physical, kopia, physical);
+        if physical && !kopia && cfg.archive_user.as_deref().is_none_or(str::is_empty) {
+            self.add(Error, "archive_user_missing", "系统归档任务缺少普通用户")
+                .next("在配置中指定非 root 的 archive_user");
         }
         let check = if missing.is_empty() {
             self.add(
@@ -467,9 +477,16 @@ pub fn run(config: &Path, job: Option<&str>, now: u64, json: bool) -> Result<boo
             } else {
                 "配置校验失败"
             };
+            let missing = err
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::NotFound);
             report
                 .add(Error, "config_invalid", message)
-                .next("核对配置路径、权限和任务引用，用 plugbak check-config 查看详情");
+                .next(if missing {
+                    "核对 --config 路径；首次使用请以普通用户运行 plugbak init --quick"
+                } else {
+                    "核对配置路径、权限和任务引用，用 plugbak check-config 查看详情"
+                });
         }
         Ok(cfg) => {
             report.add(Level::Ok, "config_valid", "配置校验通过");

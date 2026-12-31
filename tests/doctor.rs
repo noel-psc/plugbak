@@ -197,5 +197,9 @@ fn s11_bad_config_or_scope_returns_clean_diagnostics_without_echoing_input() {
     let invalid = lab.json(None, 1);
     assert_eq!(check(&invalid, "config_invalid")["level"], "error");
     assert!(lab.query(&[], 1).contains("check-config"));
+    fs::remove_file(&lab.config).unwrap();
+    let missing = lab.json(None, 1);
+    let hint = check(&missing, "config_invalid")["next"].as_str().unwrap();
+    assert!(hint.contains("--config") && hint.contains("plugbak init"));
     assert!(!lab.state.exists());
 }

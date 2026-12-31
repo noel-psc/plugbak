@@ -6,21 +6,25 @@ mod jobs;
 mod live;
 mod report;
 mod review;
+mod service;
 mod state;
 mod terminal;
 mod views;
 mod worker;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use config::Config;
 use jobs::{Mode, Task};
 use std::{io::IsTerminal, path::PathBuf};
 
+const SYSTEM_CONFIG: &str = "/etc/plugbak.toml";
+const DRAFT: &str = "plugbak.local.toml";
+
 #[derive(Parser)]
 #[command(version, about = "Verified Linux backups for removable disks")]
 struct Cli {
-    /// TOML path. Defaults to /etc/plugbak.toml, or ./plugbak.local.toml for init.
+    /// 默认读取 /etc/plugbak.toml。init 默认写入 ./plugbak.local.toml。
     #[arg(long, global = true, value_name = "FILE")]
     config: Option<PathBuf>,
     /// Emit machine-readable output (except the interactive init wizard).
@@ -34,9 +38,20 @@ struct Cli {
 enum Cmd {
     /// 交互创建备份配置，不挂盘、不登记、不启动任务。
     Init {
+        /// 从主目录中推荐常用资料目录和保留方式。
+        #[arg(long)]
+        quick: bool,
         /// 仅预览配置，不写入文件。
         #[arg(long)]
         dry_run: bool,
+    },
+    /// 从当前程序安装系统副本和 systemd 模板。首次安装需 --config，不启用任务。
+    Install,
+    /// 预览移除系统副本和模板。保留配置、凭据、索引和备份。
+    Uninstall {
+        /// 确认仅移除经过核对的系统组件。
+        #[arg(long)]
+        confirm: bool,
     },
     /// Read the last host-side observation, without opening a backup disk.
     Status { job: Option<String> },
@@ -97,17 +112,26 @@ fn main() -> Result<()> {
     if matches!(command, Cmd::ArchiveWorker) {
         return worker::child();
     }
-    if let Cmd::Init { dry_run } = command {
-        anyhow::ensure!(
+    if let Cmd::Init { dry_run, quick } = command {
+        ensure!(
             !cli.json,
             "init 是交互向导，不支持 --json。预览请用 init --dry-run"
         );
-        return init::run(
-            cli.config.unwrap_or_else(|| "plugbak.local.toml".into()),
-            dry_run,
-        );
+        return init::run(cli.config.unwrap_or_else(|| DRAFT.into()), dry_run, quick);
     }
-    let config = cli.config.unwrap_or_else(|| "/etc/plugbak.toml".into());
+    if matches!(command, Cmd::Install) {
+        ensure!(!cli.json, "install 不支持 --json");
+        return service::install(cli.config.as_deref());
+    }
+    if let Cmd::Uninstall { confirm } = command {
+        ensure!(
+            !cli.json && cli.config.is_none(),
+            "uninstall 只管理本机系统组件，不接受 --config 或 --json"
+        );
+        return service::uninstall(confirm);
+    }
+    let default_config = cli.config.is_none();
+    let config = cli.config.unwrap_or_else(|| SYSTEM_CONFIG.into());
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .context("system clock before epoch")?
@@ -133,12 +157,42 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
-    let cfg = Config::load(&config)?;
+    let _lease = match command {
+        Cmd::Enroll { .. }
+        | Cmd::Run { .. }
+        | Cmd::Tick { .. }
+        | Cmd::Verify { .. }
+        | Cmd::Restore { .. }
+        | Cmd::Clean { .. } => service::job_lease()?,
+        _ => None,
+    };
+    let cfg = match Config::load(&config) {
+        // A typo, invalid TOML, unreadable file or dangling link is not a first run.
+        Err(e)
+            if brief
+                && default_config
+                && e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                && config
+                    .symlink_metadata()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            ensure!(
+                !cli.json && terminal::interactive() && !rustix::process::geteuid().is_root(),
+                "未找到 {SYSTEM_CONFIG}。以普通用户运行 plugbak init --quick，或用 plugbak --config 文件路径 查看已有任务。"
+            );
+            return init::welcome(now);
+        }
+        result => result?,
+    };
     let task = |name| Task::new(&cfg, name, now);
     let result = match command {
-        Cmd::ArchiveWorker | Cmd::Init { .. } | Cmd::Analyze { .. } | Cmd::Doctor { .. } => {
-            unreachable!()
-        }
+        Cmd::ArchiveWorker
+        | Cmd::Init { .. }
+        | Cmd::Analyze { .. }
+        | Cmd::Doctor { .. }
+        | Cmd::Install
+        | Cmd::Uninstall { .. } => unreachable!(),
         Cmd::Status { job } => views::query(&cfg, job.as_deref(), now)?,
         Cmd::Watch { job, once } => return views::watch(&cfg, job.as_deref(), once, cli.json),
         Cmd::History { job } => return views::history(&cfg, job.as_deref(), now, cli.json),

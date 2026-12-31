@@ -8,57 +8,79 @@ Plug in. Back up. Unplug.
 
 [设计与取舍](docs/design.md) · [S01–S21 安全约束与测试入口](docs/safety.md) · [术语表](GLOSSARY.md)
 
-## 用向导生成配置
+## 用 Cargo 安装
 
-在普通用户的交互终端里运行。还没安装时，在项目目录执行：
+在含 `Cargo.toml` 和 `Cargo.lock` 的 Rust 源码目录中，以普通用户运行。编译需要 Rust stable、C 编译器、pkg-config 和 OpenSSL 开发文件；资料归档需要 rsync。
 
 ```bash
-cargo run --locked -- init
+cargo install --locked --path .
+export PATH="$HOME/.cargo/bin:$PATH"  # 默认安装位置不在 PATH 时使用
+plugbak
 ```
 
-安装后直接运行 `plugbak init`。默认在当前目录生成 `plugbak.local.toml`。`plugbak init --config /已有目录/新配置.toml` 可以更换保存位置；`plugbak init --dry-run` 只看预览，不写文件。其他命令仍默认读取 `/etc/plugbak.toml`，本地试用时要显式传 `--config`。
+Cargo 只安装当前用户的命令。未配置时也可以运行 `plugbak analyze --filesystem "$HOME"` 查看空间。普通用户在终端直接运行 `plugbak`，如果还没有 `/etc/plugbak.toml`，会看到：
 
-1. 选择资料归档或 Kopia 快照，给任务命名。
-2. 选择已有的本地目录、从设备列表选择 Btrfs 盘，或在未接盘时手动填写文件系统 UUID。只有选择列出设备时才调用 `lsblk`。请核对容量、UUID 和挂载目录；仅列出候选不代表设备健康检查已通过。多个任务可复用同一目标。
-3. 资料归档先填来源根目录，再逐个指定子目录和保留方式。例如根目录填 `~`，然后输入 `Documents`，再为 `Documents/xwechat_files` 单独选择排除。Kopia 任务需要已有的本地仓库，向导只问配置文件路径和演练样本，不读取密码。
-4. 选择频率。可继续添加任务，最后核对所有来源、目标与规则。回车采用建议值，`:b` 返回上一问，`:q` 或 `Ctrl+D` 取消。确认保存时默认不写入，输入 `y` 才发布文件。
+```text
+PlugBak  还没有系统配置
 
-配置按 `0600` 保存，不覆盖同名文件或链接。向导不创建备份目录、不挂盘、不登记、不启动任务。后续安装会将不含凭据的配置设为普通用户可读。先用 `plugbak --config plugbak.local.toml check-config` 检查，再按需登记目标。
+  1  快速配置，推荐常用资料目录
+  2  自定义配置，归档或 Kopia 快照
+  3  查看已有配置的备份状态
+  4  查看主目录所在磁盘的空间
 
-## 不挂盘，先试一次
+选择（:q 退出） [1] ›
+```
 
-需要 Linux、Rust stable、OpenSSL 开发文件、pkg-config 和 rsync。使用普通用户执行以下 Bash 示例。临时目录所在的文件系统要留有至少 5% 可用空间。`directory` 模式只核对目录和标识，不提供物理设备身份、SMART 或自动挂载保证。
+已有系统配置时，`plugbak` 直接显示备份短报。当前目录的 `plugbak.local.toml` 不会自动加载。选 3 可查看一份可信配置的状态，不会把它安装到系统。指定 `--config`、使用 `--json` 或重定向输入输出时不会弹出欢迎菜单。
+
+## 选择来源和目标
+
+`plugbak init --quick` 建立一个名为 `personal` 的资料归档任务，目标名为 `media`。先看推荐的来源和保留方式，再输入编号（如 `1,3`），或回车全选。推荐范围限于主目录下已有的真实目录，优先使用 XDG 设置的本地名称，不穿过符号链接或其他挂载。
+
+| 来源 | 推荐保留方式 |
+| --- | --- |
+| 文档、图片 | 永久保留每一版内容 |
+| 视频 | 修改历史保留 180 天，永久保留确认删除前的最后一版 |
+| 音乐 | 修改历史保留 30 天，永久保留确认删除前的最后一版 |
+
+目标必须亲自选择。已有本地目录默认仅手动备份；Btrfs 移动盘默认每天一次，仍需另行启用定时器。只有选择列出已连接设备时才运行 `lsblk`。请核对设备名、容量和 UUID，也可离线填写文件系统 UUID。设备出现在列表中不代表已通过健康检查。
+
+输入 `c` 或运行 `plugbak init` 进入自定义配置，可指定其他目录、排除子目录、更改保留方式和频率，或添加多个任务。没有符合条件的推荐目录时也会转入自定义配置。Kopia 任务使用已有的本地仓库，向导只问配置路径和恢复演练样本，不读取密码。
+
+`:b` 返回上一问，`:q`、`Ctrl+D` 或 `Ctrl+C` 退出。确认保存前不会写入配置。默认保存为当前目录下的 `plugbak.local.toml`（`0600`），不覆盖已有文件或链接。可以指定新路径或只预览：
 
 ```bash
-cargo build --locked
-bin=${CARGO_TARGET_DIR:-target}/debug/plugbak
+plugbak init --quick --dry-run
+plugbak init --config ./another.local.toml
+```
+
+## 不挂盘，试一次备份和恢复
+
+下面的 Bash 示例只用临时目录，要求所在文件系统至少有 5% 空间可用。`directory` 模式只核对目录和标识，不提供物理设备身份、SMART 或自动挂载保证。
+
+```bash
 lab=$(mktemp -d)
-mkdir -p "$lab/home/docs" "$lab/disk"
-printf 'first version\n' > "$lab/home/docs/note"
-cat > "$lab/example.toml" <<EOF
-state_dir = "$lab/state"
-[targets.demo]
-type = "directory"
-path = "$lab/disk"
-id = "demo-disk"
-[jobs.notes]
-engine = "archive"
-target = "demo"
-source = "$lab/home"
-rules = [{path="docs", mode="archive"}]
-EOF
-pb() { "$bin" --config "$lab/example.toml" "$@"; }
-pb enroll demo
-pb run notes
-pb status notes
-pb verify notes
-pb history notes --json
-points=("$lab/disk/PlugBak/snapshots/notes/"*)
-pb restore notes "${points[0]##*/}" docs/note "$lab/recovered"
-cmp "$lab/home/docs/note" "$lab/recovered"
+mkdir -p "$lab/home/Documents" "$lab/disk"
+printf 'first version\n' > "$lab/home/Documents/note"
+printf '目标目录：%s\n' "$lab/disk"
+HOME="$lab/home" XDG_CONFIG_HOME="$lab/home/.config" plugbak init --quick --config "$lab/try.toml"
 ```
 
-`enroll` 接受目标名，`run`、`verify`、`restore`、`history` 和 `clean` 接受任务名。恢复时给出完整输出文件名，父目录须存在，已存在的文件不会被覆盖。资料归档支持单个文件或符号链接，Kopia 支持单个普通文件。
+回车选中 `Documents`，输入 `1` 选择本地目录，粘贴刚才打印的目标目录。接受默认状态目录，核对后输入 `y`。在同一终端继续：
+
+```bash
+pb() { plugbak --config "$lab/try.toml" "$@"; }
+pb check-config
+pb enroll media
+pb run personal
+pb verify personal
+pb history personal
+points=("$lab/disk/PlugBak/snapshots/personal/"*)
+pb restore personal "${points[0]##*/}" Documents/note "$lab/recovered"
+cmp "$lab/home/Documents/note" "$lab/recovered"
+```
+
+`cmp` 没有输出且退出码为 0 表示内容相同。`enroll` 接受目标名，其他任务命令接受任务名。恢复时给出完整输出文件名，父目录须存在，已存在的文件不会被覆盖。资料归档支持单个文件或符号链接，Kopia 支持单个普通文件。
 
 ## 状态与重试
 
@@ -110,16 +132,44 @@ plugbak analyze personal --json
 
 系统模式需要 systemd、util-linux、btrfs-progs、smartmontools 和 rsync，桌面通知需 `notify-send`。资料归档会以 `archive_user` 身份操作。Kopia 任务需要 Kopia 0.23.1、本地文件系统仓库及至少 64 GiB 可用空间。核实仓库位于指定盘上，策略排除了备份目标、临时目录和不需要的挂载，且包含 `sample`。另存仓库密码。Kopia 自行决定快照保留，不能用 `clean` 管理。
 
-使用向导生成的配置，或复制 `config.example.toml` 为 `plugbak.local.toml` 并填写实际值。安装脚本在复制前做离线校验，不代表设备和凭据可用。Kopia 密码仅放在对应任务的 `/etc/plugbak/任务名.env`，键为 `KOPIA_PASSWORD`，权限为 root 所有、0600。不要让两代调度任务同时管理同一目标。
-
-下面的安装由管理员手动执行。安装脚本拒绝覆盖 `/usr/local/bin/plugbak`、`/etc/plugbak.toml` 和 `/etc/systemd/system/plugbak@.{service,timer}`，不自动挂载、登记或启用任务。物理盘登记先检查健康状态，再创建 `.plugbak-id` 和所需的归档目录。Kopia 的仓库身份另行绑定到主机上的配置文件旁（例如 `repository.config.plugbak-id`），配置目录必须可信、可写且在目标盘外。重复登记不会覆盖冲突的绑定；同一位置换仓库时应先核查来源。
+只做普通用户手动目录备份时，跳过本节。系统任务使用独立的 root 程序副本，不能让系统服务直接运行用户可改写的 Cargo 程序。请先核对程序来源和配置，停止旧方案的定时及插盘触发，等待旧任务退出。
 
 ```bash
-cargo build --release --locked
-sudo bash install.sh "${CARGO_TARGET_DIR:-target}/release/plugbak" plugbak.local.toml
-sudo plugbak enroll media
-sudo systemctl start plugbak@personal.service
-journalctl -u plugbak@personal.service --since today
+plugbak --config ./plugbak.local.toml check-config
+sudo "$HOME/.cargo/bin/plugbak" install --config ./plugbak.local.toml
 ```
 
-手动核对恢复样本后，再运行 `sudo systemctl enable --now plugbak@personal.timer`。每个实例开机五分钟后首次检查，退出十分钟后再检查。要停用，执行 `sudo systemctl disable --now plugbak@personal.timer` 并等待已启动的任务自然结束。这不会删除归档、配置或主机状态。切回旧方案前先确认没有新任务正在使用磁盘。
+不需要保留源码目录。`install` 安装 `/usr/local/bin/plugbak`、`/etc/plugbak.toml` 和两份 systemd 模板，不覆盖现有文件，不登记设备、不启用定时器。系统配置会以 `0644` 供普通用户查询，切勿在其中保存密码。Kopia 密码另存为 `/etc/plugbak/任务名.env`，键为 `KOPIA_PASSWORD`，文件归 root 所有、权限 `0600`。离线检查不代表仓库和凭据可用。
+
+以下以 `media` 目标和每天执行的 `personal` 任务为例。登记会检查磁盘健康，写入 `.plugbak-id` 并创建归档目录。Kopia 还会在主机配置旁写入 `repository.config.plugbak-id`，目录应可信、可写且在目标盘外。遇到身份冲突请先查明原因，不要删除标识重试。
+
+```bash
+sudo /usr/local/bin/plugbak enroll media
+sudo systemctl start --no-block plugbak@personal.service
+plugbak watch personal
+```
+
+`start --no-block` 返回只表示请求已提交。等 `plugbak status personal` 显示完成，再用 `plugbak doctor personal` 核对恢复演练、巡检和挂载记录。退出观察不会终止备份。亲自恢复一个样本并核对内容后，再启用自动备份：
+
+```bash
+sudo systemctl enable --now plugbak@personal.timer
+```
+
+每个实例开机五分钟后首次检查，任务退出十分钟后再检查。同一任务是否需要再次备份由它的计划决定。
+
+## 停用、卸载与重装
+
+**只用 Cargo 装过个人命令**：先停用自己配置的外部定时任务，再以普通用户运行 `cargo uninstall plugbak`。这不会卸载独立的系统副本。
+
+**另外装过系统组件**：`uninstall` 默认只预览。逐一禁用已启用的定时器，等待进行中的任务自然结束。下面只列出 `personal`，其他实例也要分别处理。
+
+```bash
+/usr/local/bin/plugbak uninstall
+sudo systemctl disable --now plugbak@personal.timer
+systemctl list-units 'plugbak@*'
+sudo /usr/local/bin/plugbak uninstall --confirm
+```
+
+确认后只移除匹配安装记录的系统程序、两份模板和 `/etc/plugbak/installed.json`。有活动任务、启用的实例、组件被修改或缺少安装记录时拒绝删除。旧版 `install.sh` 没有创建记录，不会被新版卸载命令自动接管。
+
+配置、Kopia 密码和仓库绑定、主机索引、设备标识、恢复点都保留。要继续使用原系统配置，重新安装个人命令后运行 `sudo "$HOME/.cargo/bin/plugbak" install`，省略 `--config`。核对任务和设备后再按需启用定时器。

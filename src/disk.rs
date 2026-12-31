@@ -1,4 +1,6 @@
-use crate::{check_name, check_relative};
+mod scrub;
+
+use crate::{check_name, check_relative, progress::Progress};
 use anyhow::{Context, Result, ensure};
 use rustix::fs::{
     AtFlags, CWD, FlockOperation, Mode, OFlags, ResolveFlags, Statx, StatxAttributes, StatxFlags,
@@ -243,11 +245,19 @@ impl Volume<'_> {
         }
     }
 
-    pub fn health(&self, scrub: bool) -> Result<()> {
-        self.probe_health(scrub, || self.checked_device())
+    pub fn health(&self) -> Result<()> {
+        self.probe_health(None, || self.checked_device())
     }
 
-    fn probe_health(&self, scrub: bool, check: impl Fn() -> Result<Option<PathBuf>>) -> Result<()> {
+    pub fn scrub(&self, report: &mut (dyn FnMut(Progress) + Send)) -> Result<()> {
+        self.probe_health(Some(report), || self.checked_device())
+    }
+
+    fn probe_health(
+        &self,
+        scrub: Option<&mut (dyn FnMut(Progress) + Send)>,
+        check: impl Fn() -> Result<Option<PathBuf>>,
+    ) -> Result<()> {
         let Some(device) = check()? else {
             return Ok(());
         };
@@ -275,8 +285,10 @@ impl Volume<'_> {
             recheck()
         };
         stats()?;
-        if scrub {
-            self.btrfs(&["scrub", "start", "-B", "-r", "-R", "-d"], check_scrub)?;
+        if let Some(report) = scrub {
+            scrub::observe(&self.dir, report, || {
+                self.btrfs(&["scrub", "start", "-B", "-r", "-R", "-d"], check_scrub)
+            })?;
             stats()?;
         }
         Ok(())
@@ -303,13 +315,13 @@ impl Volume<'_> {
     fn enroll(&self) -> Result<()> {
         let destination = self.root.join(MARKER);
         match fs::symlink_metadata(&destination) {
-            Ok(_) => return self.health(false),
+            Ok(_) => return self.health(),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
         // Only a new marker can use the pin alone. Even creating the temporary
         // file must wait for SMART and device stats on the verified mount.
-        self.probe_health(false, || self.target.check_pin(&self.dir))?;
+        self.probe_health(None, || self.target.check_pin(&self.dir))?;
         let mut marker = tempfile::NamedTempFile::new_in(&self.root)?;
         writeln!(marker, "{}", self.target.id())?;
         marker
@@ -411,7 +423,27 @@ fn syscall(result: libc::c_int) -> io::Result<()> {
     }
 }
 
-pub(crate) fn btrfs_identity(dir: &File) -> Result<(u64, [u8; 16])> {
+pub(crate) struct BtrfsIdentity {
+    pub members: u64,
+    max_id: u64,
+    fsid: [u8; 16],
+}
+
+impl BtrfsIdentity {
+    pub(crate) fn allocation_root(&self) -> Result<PathBuf> {
+        use std::fmt::Write as _;
+        let mut uuid = String::with_capacity(36);
+        for (i, b) in self.fsid.iter().enumerate() {
+            if matches!(i, 4 | 6 | 8 | 10) {
+                uuid.push('-');
+            }
+            write!(&mut uuid, "{b:02x}")?;
+        }
+        Ok(Path::new("/sys/fs/btrfs").join(uuid).join("allocation"))
+    }
+}
+
+pub(crate) fn btrfs_identity(dir: &File) -> Result<BtrfsIdentity> {
     let mut fs = [0u8; 1024];
     // SAFETY: BTRFS_IOC_FS_INFO fills exactly this size of writable buffer.
     unsafe {
@@ -422,10 +454,11 @@ pub(crate) fn btrfs_identity(dir: &File) -> Result<(u64, [u8; 16])> {
         ))
         .context("cannot identify mounted Btrfs filesystem")?;
     }
-    Ok((
-        u64::from_ne_bytes(fs[8..16].try_into()?),
-        fs[16..32].try_into()?,
-    ))
+    Ok(BtrfsIdentity {
+        max_id: u64::from_ne_bytes(fs[..8].try_into()?),
+        members: u64::from_ne_bytes(fs[8..16].try_into()?),
+        fsid: fs[16..32].try_into()?,
+    })
 }
 
 fn verify_btrfs(dir: &File, info: &Statx, uuid: &str) -> Result<PathBuf> {
@@ -433,7 +466,7 @@ fn verify_btrfs(dir: &File, info: &Statx, uuid: &str) -> Result<PathBuf> {
         mount_root(info)? && info.stx_ino == 256,
         "target is not a Btrfs root mount"
     );
-    let (members, fsid) = btrfs_identity(dir)?;
+    let fs = btrfs_identity(dir)?;
     let mut subvol = [0u8; 504];
     // SAFETY: BTRFS_IOC_GET_SUBVOL_INFO fills the initialized 504-byte buffer.
     unsafe {
@@ -445,7 +478,7 @@ fn verify_btrfs(dir: &File, info: &Statx, uuid: &str) -> Result<PathBuf> {
         .context("cannot identify mounted Btrfs subvolume")?;
     }
     ensure!(
-        members == 1 && matches_uuid(&fsid, uuid) && subvol[..8] == 5_u64.to_ne_bytes(),
+        fs.members == 1 && matches_uuid(&fs.fsid, uuid) && subvol[..8] == 5_u64.to_ne_bytes(),
         "expected the configured single-device Btrfs top-level mount"
     );
     let device = device_for(uuid)?.context("mounted device disappeared")?;

@@ -28,7 +28,7 @@ fn s01_only_explicit_enrollment_creates_a_marker_and_never_replaces_a_conflict()
     assert_eq!(fs::read_to_string(&marker)?, "test-disk\n");
     let enrolled = fs::metadata(&marker)?;
     assert_eq!(enrolled.permissions().mode() & 0o777, 0o644);
-    target.mounted(true, |volume| volume.health(false))?;
+    target.mounted(true, |volume| volume.health())?;
     assert_eq!(fs::metadata(&marker)?.ino(), enrolled.ino());
     let other = directory(root.path(), "wrong");
     assert!(other.mounted(true, write).is_err());
@@ -296,9 +296,9 @@ fn s11_directory_health_checks_identity_without_requesting_device_access() -> Re
     let root = tempfile::tempdir()?;
     let target = directory(root.path(), "local");
     let result = target.mounted(true, |volume| {
-        volume.health(true)?;
+        volume.scrub(&mut |_| panic!("directory targets have no scrub progress"))?;
         fs::remove_file(volume.root().join(".plugbak-id"))?;
-        assert!(volume.health(false).is_err());
+        assert!(volume.health().is_err());
         assert!(volume.inherit(&mut Command::new("/bin/sh")).is_err());
         Ok(())
     });

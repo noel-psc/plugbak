@@ -98,36 +98,71 @@ fn progress(term: Terminal, job: &Value, now: u64) -> Vec<String> {
     let done = frame["completed"].as_u64().unwrap_or(0);
     let total = frame["total"].as_u64().filter(|n| *n > 0 && *n >= done);
     let mut lines = Vec::new();
-    let age = now.saturating_sub(job["attempted_at"].as_u64().unwrap_or(now));
-    let mut meta = format!("耗时 {}", elapsed(age));
-    match text(job, "phase") {
-        "copying" => {
-            let mut bytes = size(done);
+    let phase = text(job, "phase");
+    let mut meta = if phase == "scrub" {
+        frame["elapsed_seconds"]
+            .as_u64()
+            .map_or_else(String::new, |s| format!("巡检耗时 {}", elapsed(s)))
+    } else {
+        let age = now.saturating_sub(job["attempted_at"].as_u64().unwrap_or(now));
+        format!("耗时 {}", elapsed(age))
+    };
+    match phase {
+        "copying" | "scrub" => {
+            let room = w.saturating_sub(2);
             if let Some(total) = total {
                 let pct = u128::from(done) * 100 / u128::from(total);
-                bytes = format!("{pct:>3}%  {bytes} / {}", size(total));
-                let length = w.saturating_sub(bytes.width() + 5).min(55);
-                if length >= 8 {
+                let estimate = if phase == "scrub" { "约" } else { "" };
+                let amounts = format!("{} / {estimate}{}", size(done), size(total));
+                let percent = format!("{pct:>3}%");
+                // Keep enough cells to show early progress even at 42 columns.
+                let together = amounts.width() + percent.width() + 4 + 16 <= room;
+                let label = if together {
+                    format!("{percent}  {amounts}")
+                } else {
+                    percent
+                };
+                let length = room.saturating_sub(label.width() + 2).min(55);
+                if length >= 4 {
                     let filled = (u128::from(done) * length as u128 / u128::from(total)) as usize;
-                    bytes = format!(
-                        "{}{}  {bytes}",
+                    lines.push(format!(
+                        "  {}{}  {label}",
                         term.paint(Tone::Live, &"━".repeat(filled)),
                         term.paint(Tone::Muted, &"─".repeat(length - filled))
-                    );
+                    ));
                 } else {
-                    bytes = fit(&bytes, w.saturating_sub(2));
+                    lines.push(fit(&format!("  {label}"), w));
                 }
+                if !together {
+                    lines.push(fit(&format!("  {amounts}"), w));
+                }
+            } else if phase == "scrub" {
+                let detail = if done == 0 {
+                    "巡检进度暂不可用".to_owned()
+                } else {
+                    format!("已检查 {}", size(done))
+                };
+                lines.push(fit(&format!("  {detail}"), w));
+            } else {
+                lines.push(fit(&format!("  {}", size(done)), w));
             }
-            lines.push(format!("  {bytes}"));
             if let Some(rate) = frame["bytes_per_second"].as_u64().filter(|n| *n != 0) {
                 let mut speed = format!("{}/s", size(rate));
-                if let Some(n) = total.filter(|n| *n > done) {
-                    speed += &format!("  预计剩余 {}", elapsed((n - done).div_ceil(rate)));
+                if let Some(eta) = frame["eta_seconds"]
+                    .as_u64()
+                    .filter(|_| total.is_some_and(|n| n > done))
+                {
+                    let estimate = format!("预计剩余 {}", elapsed(eta));
+                    if speed.width() + estimate.width() + 2 <= room {
+                        speed += &format!("  {estimate}");
+                    } else {
+                        lines.push(fit(&format!("  {estimate}"), w));
+                    }
                 }
                 if meta.width() + speed.width() + 6 <= w {
                     meta += &format!("    {speed}");
                 } else {
-                    lines.push(format!("  {}", fit(&speed, w.saturating_sub(2))));
+                    lines.push(fit(&format!("  {speed}"), w));
                 }
             }
         }
@@ -137,7 +172,9 @@ fn progress(term: Terminal, job: &Value, now: u64) -> Vec<String> {
         }
         _ => {}
     }
-    lines.push(term.paint(Tone::Muted, &fit(&format!("  {meta}"), w)));
+    if !meta.is_empty() {
+        lines.push(term.paint(Tone::Muted, &fit(&format!("  {meta}"), w)));
+    }
     lines
 }
 
@@ -166,7 +203,7 @@ fn guidance(term: Terminal, items: &[Value], out: &mut Vec<String>) {
     }
 }
 
-fn compact(term: Terminal, items: &[Value], now: u64) -> Vec<String> {
+fn compact(term: Terminal, items: &[Value], now: u64, details: bool) -> Vec<String> {
     let w = term.cols.saturating_sub(1);
     let name = items
         .iter()
@@ -204,6 +241,9 @@ fn compact(term: Terminal, items: &[Value], now: u64) -> Vec<String> {
             line.push_str(&term.paint(Tone::Muted, &right));
         }
         out.push(line);
+        if details && running(job) {
+            out.extend(progress(term, job, now));
+        }
     }
     guidance(term, items, &mut out);
     out
@@ -214,7 +254,7 @@ fn compact(term: Terminal, items: &[Value], now: u64) -> Vec<String> {
 fn table(term: Terminal, items: &[Value], now: u64) -> Vec<String> {
     let w = term.cols.saturating_sub(1);
     if w < 34 {
-        return compact(term, items, now);
+        return compact(term, items, now, true);
     }
     let mut columns = vec![(0, 8usize), (2, 10), (3, 11)];
     for (i, n) in [(4, 8), (6, 10), (5, 8), (1, 5), (7, 11)] {
@@ -348,7 +388,7 @@ fn table(term: Terminal, items: &[Value], now: u64) -> Vec<String> {
 pub fn status(value: &Value, brief: bool, now: u64) {
     let term = Terminal::detect();
     let lines = if brief {
-        compact(term, jobs(value), now)
+        compact(term, jobs(value), now, false)
     } else {
         table(term, jobs(value), now)
     };
@@ -482,4 +522,66 @@ pub fn watch(cfg: &Config, name: Option<&str>, once: bool, json: bool) -> Result
     status(&value, false, live::now());
     io::stdout().flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn scrub_shows_actual_bytes_and_its_own_clock_even_on_narrow_terminals() {
+        let gib = 1_u64 << 30;
+        let job = json!({
+            "job": "personal", "engine":"rsync", "target":"media", "active":true,
+            "phase": "scrub", "attempted_at": 1, "mount":"in_use",
+            "progress": {"completed": 120 * gib, "total": 320 * gib, "elapsed_seconds": 960,
+                "bytes_per_second": 128 * 1024 * 1024, "eta_seconds": 1600}
+        });
+        for cols in [28, 42, 80] {
+            let term = Terminal {
+                cols,
+                rows: 24,
+                color: false,
+            };
+            let lines = table(term, std::slice::from_ref(&job), 5401);
+            let screen = lines.join("\n");
+            assert!(lines.iter().all(|s| s.width() < cols), "{screen}");
+            for part in [
+                "37%",
+                "━",
+                "120.00 GiB",
+                "320.00 GiB",
+                "128.00 MiB/s",
+                "预计剩余 26:40",
+                "巡检耗时 16:00",
+                "请勿拔",
+            ] {
+                assert!(screen.contains(part), "{cols}: missing {part}: {screen}");
+            }
+            assert!(!screen.contains("1:30:00") && !screen.contains("已完成"));
+        }
+    }
+
+    #[test]
+    fn unavailable_or_inconsistent_scrub_estimates_do_not_turn_into_zero_percent_or_success() {
+        let term = Terminal {
+            cols: 42,
+            rows: 24,
+            color: false,
+        };
+        let mut job =
+            json!({"phase":"scrub", "attempted_at":1, "progress":{"completed":0,"total":null}});
+        let empty = progress(term, &job, 3601).join("\n");
+        assert!(empty.contains("暂不可用") && !empty.contains(['%', ':']));
+        for total in [Value::Null, json!(0), json!(1)] {
+            job["progress"] = json!({"completed":4096, "total":total, "bytes_per_second":256,"elapsed_seconds":16});
+            let screen = progress(term, &job, 3601).join("\n");
+            assert!(
+                screen.contains("已检查 4.00 KiB") && screen.contains("00:16"),
+                "{screen}"
+            );
+            assert!(!screen.contains('%') && !screen.contains("剩余"));
+        }
+    }
 }

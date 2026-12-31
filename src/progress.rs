@@ -21,11 +21,15 @@ pub enum Phase {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Progress {
     pub phase: Phase,
-    /// Regular files for scans and verification, logical bytes for copying.
+    /// Regular files for scans and verification, logical bytes for copying,
+    /// data plus tree bytes checked on the device for a scrub.
     pub completed: u64,
     pub total: Option<u64>,
-    /// Average logical bytes processed per second, including verified clones.
+    /// Average bytes per second within this phase, not the whole attempt.
     pub bytes_per_second: Option<u64>,
+    /// Monotonic scrub duration. Older observations have no phase clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_seconds: Option<u64>,
 }
 
 impl Progress {
@@ -35,8 +39,23 @@ impl Progress {
             completed: 0,
             total: None,
             bytes_per_second: None,
+            elapsed_seconds: None,
         }
     }
+
+    pub fn eta_seconds(&self) -> Option<u64> {
+        let bytes = self.total?.checked_sub(self.completed)?;
+        let rate = self.bytes_per_second.filter(|&rate| rate > 0)?;
+        (bytes > 0).then(|| bytes.div_ceil(rate))
+    }
+}
+
+pub(crate) fn rate(completed: u64, elapsed: Duration) -> Option<u64> {
+    if completed == 0 || elapsed < INTERVAL {
+        return None;
+    }
+    let speed = u128::from(completed) * 1_000_000_000 / elapsed.as_nanos();
+    u64::try_from(speed).ok().filter(|&v| v != 0)
 }
 
 const INTERVAL: Duration = Duration::from_millis(500);
@@ -99,9 +118,8 @@ impl<'a> Meter<'a> {
         self.updated = Instant::now();
         self.last.completed = completed;
         let elapsed = self.updated.duration_since(self.started);
-        if self.last.phase == Phase::Copying && elapsed >= INTERVAL {
-            let per_second = u128::from(completed) * 1_000_000_000 / elapsed.as_nanos();
-            self.last.bytes_per_second = u64::try_from(per_second).ok();
+        if self.last.phase == Phase::Copying {
+            self.last.bytes_per_second = rate(completed, elapsed);
         }
         (self.report)(self.last.clone());
     }

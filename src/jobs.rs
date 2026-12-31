@@ -129,7 +129,10 @@ impl<'a> Task<'a> {
         public["progress"] = Value::Null;
         if let Some((progress, updated)) = observation {
             public["phase"] = serde_json::to_value(progress.phase)?;
-            public["progress"] = serde_json::to_value(progress)?;
+            public["progress"] = serde_json::to_value(&progress)?;
+            if matches!(progress.phase, Phase::Copying | Phase::Scrub) {
+                public["progress"]["eta_seconds"] = progress.eta_seconds().into();
+            }
             public["updated_at"] = updated.into();
         }
         public["job"] = self.name.into();
@@ -209,7 +212,7 @@ impl<'a> Task<'a> {
     ) -> Result<Value> {
         let apply = confirmation.is_some();
         if apply {
-            vol.health(false)?;
+            vol.health()?;
         }
         let out = worker::perform(
             self.cfg,
@@ -300,7 +303,7 @@ impl<'a> Task<'a> {
             }
         }
         vol.check()?;
-        s.last_drill = Some(self.now);
+        s.last_drill = Some(live::now());
         s.save(&self.path)
     }
 
@@ -367,8 +370,8 @@ impl<'a> Task<'a> {
             s.attempted_at = Some(now);
             s.save(&self.path)?;
             if physical {
-                vol.health(false)?;
-                s.last_health_check = Some(now);
+                vol.health()?;
+                s.last_health_check = Some(live::now());
             }
             if backup {
                 self.backup(vol, &mut s, &mut live)?;
@@ -379,9 +382,9 @@ impl<'a> Task<'a> {
             }
             if scrub {
                 live.stage(Phase::Scrub);
-                vol.health(true)?;
+                vol.scrub(&mut |frame| live.update(frame))?;
                 vol.check()?;
-                s.last_scrub = Some(now);
+                s.last_scrub = Some(live::now());
             }
             let capacity = space(vol.root(), 0)?;
             s.space_free = Some(capacity.available);
@@ -447,4 +450,46 @@ pub enum Mode {
     Run,
     Tick,
     Verify,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drill_completion_is_not_backdated_to_the_start_of_the_attempt() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("source");
+        let target = root.path().join("target");
+        let state = root.path().join("state");
+        std::fs::create_dir_all(source.join("docs"))?;
+        std::fs::create_dir(&target)?;
+        std::fs::write(source.join("docs/note"), "recovery sample")?;
+        let cfg = Config::parse(&format!(
+            r#"
+state_dir = {state:?}
+[targets.data]
+type = "directory"
+path = {target:?}
+id = "timing"
+[jobs.notes]
+engine = "archive"
+target = "data"
+source = {source:?}
+rules = [{{path = "docs", mode = "archive"}}]
+"#
+        ))?;
+        let started = live::now() - 120;
+        enroll(&cfg, "data", started)?;
+        let job = Task::new(&cfg, "notes", started)?;
+        let before = live::now();
+        let result = job.execute(Mode::Tick)?;
+        assert_eq!(result["attempted_at"], started);
+        let drill = result["last_drill"]
+            .as_u64()
+            .context("drill was not recorded")?;
+        assert!((before..=live::now()).contains(&drill));
+        assert!(result["last_scrub"].is_null());
+        Ok(())
+    }
 }

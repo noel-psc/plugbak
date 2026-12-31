@@ -4,7 +4,6 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
-    fmt::Write as _,
     fs::{self, File, OpenOptions},
     os::unix::fs::OpenOptionsExt,
     path::Path,
@@ -53,15 +52,8 @@ fn group(path: &Path) -> Result<Group> {
 }
 
 fn allocation(dir: &File, capacity: u64) -> Result<Allocation> {
-    let (members, bytes) = btrfs_identity(dir)?;
-    let mut uuid = String::with_capacity(36);
-    for (i, b) in bytes.iter().enumerate() {
-        if matches!(i, 4 | 6 | 8 | 10) {
-            uuid.push('-');
-        }
-        write!(&mut uuid, "{b:02x}")?;
-    }
-    let root = Path::new("/sys/fs/btrfs").join(uuid).join("allocation");
+    let fs = btrfs_identity(dir)?;
+    let root = fs.allocation_root()?;
     let data = group(&root.join("data"))?;
     let metadata = group(&root.join("metadata"))?;
     let system = group(&root.join("system"))?;
@@ -69,7 +61,7 @@ fn allocation(dir: &File, capacity: u64) -> Result<Allocation> {
     let used_bytes = data.disk_used + metadata.disk_used + system.disk_used;
     // Only subtract physical allocation from statvfs capacity where the
     // units agree. Multi-device and replicated data profiles may differ.
-    let unallocated_bytes = if members == 1 && data.disk_total == data.total_bytes {
+    let unallocated_bytes = if fs.members == 1 && data.disk_total == data.total_bytes {
         capacity.checked_sub(allocated_bytes)
     } else {
         None

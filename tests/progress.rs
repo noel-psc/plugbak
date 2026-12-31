@@ -9,6 +9,16 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use tempfile::tempdir;
 
+#[test]
+fn previous_scrub_observations_are_readable_but_have_no_invented_clock_or_eta() -> Result<()> {
+    let legacy: Progress = serde_json::from_str(
+        r#"{"phase":"scrub","completed":0,"total":null,"bytes_per_second":null}"#,
+    )?;
+    assert_eq!(legacy.phase, Phase::Scrub);
+    assert_eq!(legacy.elapsed_seconds, None);
+    assert_eq!(legacy.eta_seconds(), None);
+    Ok(())
+}
 fn with_store(test: impl FnOnce(&Store<'_>) -> Result<()>) -> Result<()> {
     let source = tempdir()?;
     let disk = tempdir()?;
